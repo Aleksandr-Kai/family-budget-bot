@@ -118,8 +118,13 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
 
 // ---------- Главная ----------
 
+let myChatId = null;
+
 async function loadDashboard() {
   try {
+    const me = await api("/api/me");
+    myChatId = me.chat_id;
+
     const d = await api("/api/dashboard");
 
     document.getElementById("shared-remaining").textContent = fmt(d.shared_remaining);
@@ -137,6 +142,10 @@ async function loadDashboard() {
           <span class="cat">бюджет ${fmt(p.budget)} · потрачено ${fmt(p.spent)}</span>
         </div>
         <span class="amount">${fmt(p.remaining)}</span>`;
+      if (p.chat_id !== myChatId) {
+        row.classList.add("clickable");
+        row.addEventListener("click", () => openTransferModal(p));
+      }
       perPerson.appendChild(row);
     });
 
@@ -151,16 +160,15 @@ async function loadDashboard() {
 
     document.getElementById("today-total").textContent = fmt(d.today_total);
 
-    await loadPeriodSettingsIfAdmin();
+    await loadPeriodSettingsIfAdmin(me);
   } catch (e) {
     showToast(e.message);
   }
 }
 
-async function loadPeriodSettingsIfAdmin() {
+async function loadPeriodSettingsIfAdmin(me) {
   const card = document.getElementById("period-settings-card");
   try {
-    const me = await api("/api/me");
     if (!me.is_admin) {
       card.classList.add("hidden");
       return;
@@ -220,6 +228,65 @@ document.getElementById("budget-submit").addEventListener("click", async () => {
     const res = await api("/api/budget", { method: "POST", body: JSON.stringify({ amount: raw }) });
     hint.textContent = `Личный бюджет: ${fmt(res.amount)}`;
     input.value = "";
+    loadDashboard();
+  } catch (e) {
+    hint.textContent = e.message;
+    hint.classList.add("error");
+  }
+});
+
+// ---------- Перевод между личными бюджетами ----------
+
+let transferTarget = null;
+
+function openTransferModal(person) {
+  transferTarget = person;
+  document.getElementById("transfer-title").textContent = person.display_name;
+  document.getElementById("transfer-menu").classList.remove("hidden");
+  document.getElementById("transfer-form").classList.add("hidden");
+  document.getElementById("transfer-amount-input").value = "";
+  const hint = document.getElementById("transfer-hint");
+  hint.textContent = "";
+  hint.classList.remove("error");
+  document.getElementById("transfer-modal").classList.remove("hidden");
+}
+
+function closeTransferModal() {
+  document.getElementById("transfer-modal").classList.add("hidden");
+  transferTarget = null;
+}
+
+document.querySelector("#transfer-modal .modal-backdrop").addEventListener("click", closeTransferModal);
+document.getElementById("transfer-close-btn").addEventListener("click", closeTransferModal);
+
+document.getElementById("transfer-action-btn").addEventListener("click", () => {
+  document.getElementById("transfer-menu").classList.add("hidden");
+  document.getElementById("transfer-form").classList.remove("hidden");
+  document.getElementById("transfer-amount-input").focus();
+});
+
+document.getElementById("transfer-submit-btn").addEventListener("click", async () => {
+  const input = document.getElementById("transfer-amount-input");
+  const hint = document.getElementById("transfer-hint");
+  hint.textContent = "";
+  hint.classList.remove("error");
+
+  const amount = parseFloat(input.value.replace(",", "."));
+  if (!amount || amount <= 0) {
+    hint.textContent = "Введите сумму больше нуля";
+    hint.classList.add("error");
+    return;
+  }
+  if (!transferTarget) return;
+
+  try {
+    await api("/api/budget/transfer", {
+      method: "POST",
+      body: JSON.stringify({ to_chat_id: transferTarget.chat_id, amount }),
+    });
+    const name = transferTarget.display_name;
+    closeTransferModal();
+    showToast(`Переведено ${fmt(amount)} → ${name}`);
     loadDashboard();
   } catch (e) {
     hint.textContent = e.message;

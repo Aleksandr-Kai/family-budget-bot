@@ -988,6 +988,15 @@ async def broadcast_message(text: str, reply_markup=None, parse_mode=None):
             logger.exception("Не удалось отправить рассылку в чат %s", chat_id)
 
 
+async def notify_chat(chat_id: int, text: str):
+    if telegram_bot is None:
+        return
+    try:
+        await telegram_bot.send_message(chat_id, text)
+    except Exception:
+        logger.exception("Не удалось отправить уведомление в чат %s", chat_id)
+
+
 async def notify_if_shopping_list_cleared():
     """Если список покупок только что полностью опустел — сообщает об этом
     всем рассылкой. Кнопка "Список покупок" теперь часть главного меню и
@@ -1110,6 +1119,42 @@ def resolve_budget_amount(chat_id: int, raw: str):
         return current["amount"] + value, None
 
     return value, None
+
+
+def transfer_personal_budget(from_chat_id: int, to_chat_id: int, amount: float):
+    """Переводит amount (в сомах) из личного бюджета from_chat_id в личный
+    бюджет to_chat_id. Общий семейный бюджет (сумма всех личных) не
+    меняется — деньги просто перекладываются между людьми.
+
+    Возвращает (ok, error)."""
+    if amount <= 0:
+        return False, "Сумма должна быть больше нуля"
+    if from_chat_id == to_chat_id:
+        return False, "Нельзя перевести самому себе"
+    sender = get_personal_budget(from_chat_id)
+    if not sender:
+        return False, "У вас не задан личный бюджет"
+    if sender["amount"] < amount:
+        return False, "Недостаточно средств в личном бюджете"
+    receiver = get_personal_budget(to_chat_id)
+    if not receiver:
+        return False, "У получателя не задан личный бюджет"
+
+    conn = get_conn()
+    conn.execute(
+        "UPDATE personal_budget SET amount = amount - ? WHERE chat_id = ?",
+        (amount, from_chat_id),
+    )
+    conn.execute(
+        "UPDATE personal_budget SET amount = amount + ? WHERE chat_id = ?",
+        (amount, to_chat_id),
+    )
+    conn.commit()
+    conn.close()
+    logger.info(
+        "Перевод личного бюджета: %s -> %s, сумма=%s", from_chat_id, to_chat_id, amount
+    )
+    return True, None
 
 
 def get_all_personal_budgets():

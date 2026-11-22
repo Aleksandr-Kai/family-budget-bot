@@ -97,6 +97,26 @@
 
   <div id="toast" class="toast hidden"></div>
 
+  <div id="transfer-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="card-title" id="transfer-title">Пользователь</div>
+
+      <div id="transfer-menu">
+        <button id="transfer-action-btn" class="secondary">💸 Перевести деньги</button>
+        <button id="transfer-close-btn" class="secondary">Закрыть</button>
+      </div>
+
+      <div id="transfer-form" class="hidden">
+        <div class="budget-form">
+          <input id="transfer-amount-input" type="number" min="0" step="any" inputmode="decimal" placeholder="Сумма в сомах">
+          <button id="transfer-submit-btn">Перевести</button>
+        </div>
+        <div class="hint" id="transfer-hint"></div>
+      </div>
+    </div>
+  </div>
+
   <nav class="bottom-nav">
     <button class="nav-btn active" data-screen="home"><span class="nav-icon">🏠</span><span class="nav-label">Главная</span></button>
     <button class="nav-btn" data-screen="expenses"><span class="nav-icon">🧾</span><span class="nav-label">Расходы</span></button>
