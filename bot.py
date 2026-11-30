@@ -1337,7 +1337,7 @@ def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
 def get_personal_budget(chat_id: int):
     conn = get_conn()
     row = conn.execute(
-        "SELECT amount, display_name FROM personal_budget WHERE chat_id = ?",
+        "SELECT amount, display_name, start_date FROM personal_budget WHERE chat_id = ?",
         (chat_id,),
     ).fetchone()
     conn.close()
@@ -1368,6 +1368,12 @@ def resolve_budget_amount(chat_id: int, raw: str):
         current = get_personal_budget(chat_id)
         if not current:
             return None, "Личный бюджет ещё не задан — сначала укажите точную сумму, без + или -."
+        if current["start_date"] < current_period_start():
+            return None, (
+                "В этом отчётном периоде вы ещё не задавали личный бюджет "
+                "(он обнулён после начала нового периода) — сначала укажите "
+                "точную сумму, без + или -."
+            )
         return current["amount"] + value, None
 
     return value, None
