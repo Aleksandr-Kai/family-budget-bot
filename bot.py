@@ -828,6 +828,25 @@ def init_db():
         )"""
     )
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS period_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            period_start TEXT NOT NULL,
+            period_end TEXT NOT NULL,
+            shared_budget_total REAL NOT NULL,
+            shared_spent REAL NOT NULL,
+            shared_remaining REAL NOT NULL,
+            details TEXT NOT NULL,
+            logged_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS period_watch_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            logged_start TEXT,
+            warned_start TEXT
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS categories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE
@@ -1059,6 +1078,129 @@ def current_period_start() -> str:
         year = now.year - 1 if now.month == 1 else now.year
         candidate = datetime(year, month, clamp_day(year, month))
     return candidate.isoformat()
+
+
+def next_period_start() -> str:
+    """Дата начала СЛЕДУЮЩЕГО отчётного периода (идущего сразу за текущим)."""
+    day = get_period_day()
+    cur = datetime.fromisoformat(current_period_start())
+    month = cur.month + 1 if cur.month < 12 else 1
+    year = cur.year + 1 if cur.month == 12 else cur.year
+    clamp = min(day, calendar.monthrange(year, month)[1])
+    return datetime(year, month, clamp).isoformat()
+
+
+def get_period_watch_state():
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT logged_start, warned_start FROM period_watch_state WHERE id = 1"
+    ).fetchone()
+    conn.close()
+    if not row:
+        return {"logged_start": None, "warned_start": None}
+    return {"logged_start": row["logged_start"], "warned_start": row["warned_start"]}
+
+
+def set_period_watch_state(logged_start: str, warned_start: str):
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO period_watch_state (id, logged_start, warned_start)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+               logged_start=excluded.logged_start, warned_start=excluded.warned_start""",
+        (logged_start, warned_start),
+    )
+    conn.commit()
+    conn.close()
+
+
+def log_period_close(period_start: str, period_end: str):
+    """Фиксирует в period_history итоговое состояние отчётного периода,
+    который только что закончился (от period_start до period_end,
+    не включительно)."""
+    shared_total = get_shared_budget_total()
+    shared_spent = get_spent_since(period_start, period_end)
+    per_person = []
+    for r in get_all_personal_budgets():
+        spent = get_spent_since_by_chat(r["chat_id"], period_start, period_end)
+        per_person.append(
+            {
+                "display_name": r["display_name"] or str(r["chat_id"]),
+                "budget": r["amount"],
+                "spent": spent,
+                "remaining": r["amount"] - spent,
+            }
+        )
+    details = json.dumps(per_person, ensure_ascii=False)
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO period_history
+               (period_start, period_end, shared_budget_total, shared_spent,
+                shared_remaining, details, logged_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            period_start,
+            period_end,
+            shared_total,
+            shared_spent,
+            shared_total - shared_spent,
+            details,
+            datetime.now().isoformat(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+    logger.info(
+        "Закрыт отчётный период %s — %s: бюджет=%s, потрачено=%s, остаток=%s, по людям=%s",
+        period_start[:10],
+        period_end[:10],
+        shared_total,
+        shared_spent,
+        shared_total - shared_spent,
+        per_person,
+    )
+
+
+async def warn_period_ending(next_start: str, days_left: int):
+    date_label = datetime.fromisoformat(next_start).strftime("%d.%m")
+    period_start = current_period_start()
+    lines = [f"⏳ Через {days_left} дн. ({date_label}) начнётся новый отчётный период."]
+    shared_total = get_shared_budget_total()
+    shared_spent = get_spent_since(period_start)
+    lines.append(f"Общий остаток сейчас: {shared_total - shared_spent:g} сом.")
+    for r in get_all_personal_budgets():
+        spent = get_spent_since_by_chat(r["chat_id"], period_start)
+        name = r["display_name"] or str(r["chat_id"])
+        lines.append(f"— {name}: остаток {r['amount'] - spent:g} сом")
+    await broadcast_message("\n".join(lines))
+
+
+async def check_period_transition():
+    """Вызывается периодически: фиксирует закрытие прошедшего периода в
+    лог и один раз предупреждает о скором начале нового."""
+    state = get_period_watch_state()
+    period_start = current_period_start()
+    nxt = next_period_start()
+    days_left = (datetime.fromisoformat(nxt) - datetime.now()).total_seconds() / 86400
+
+    if state["logged_start"] != period_start:
+        if state["logged_start"] is not None:
+            log_period_close(state["logged_start"], period_start)
+        set_period_watch_state(period_start, None)
+        state = {"logged_start": period_start, "warned_start": None}
+
+    if state["warned_start"] != period_start and 0 <= days_left <= 3:
+        await warn_period_ending(nxt, max(1, round(days_left)))
+        set_period_watch_state(period_start, period_start)
+
+
+async def period_watcher_loop():
+    while True:
+        try:
+            await check_period_transition()
+        except Exception:
+            logger.exception("Ошибка в period_watcher_loop")
+        await asyncio.sleep(6 * 3600)
 
 
 def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
@@ -1417,23 +1559,37 @@ async def delete_shopping_items_by_names(names: list) -> list:
     return deleted
 
 
-def get_spent_since(since: str) -> float:
+def get_spent_since(since: str, until: str = None) -> float:
     conn = get_conn()
-    row = conn.execute(
-        "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE created_at >= ?",
-        (since,),
-    ).fetchone()
+    if until:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
+            "WHERE created_at >= ? AND created_at < ?",
+            (since, until),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE created_at >= ?",
+            (since,),
+        ).fetchone()
     conn.close()
     return row["total"]
 
 
-def get_spent_since_by_chat(chat_id: int, since: str) -> float:
+def get_spent_since_by_chat(chat_id: int, since: str, until: str = None) -> float:
     conn = get_conn()
-    row = conn.execute(
-        "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
-        "WHERE chat_id = ? AND created_at >= ?",
-        (chat_id, since),
-    ).fetchone()
+    if until:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
+            "WHERE chat_id = ? AND created_at >= ? AND created_at < ?",
+            (chat_id, since, until),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
+            "WHERE chat_id = ? AND created_at >= ?",
+            (chat_id, since),
+        ).fetchone()
     conn.close()
     return row["total"]
 
@@ -2547,6 +2703,8 @@ async def post_init(app: Application):
         )
     else:
         await app.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+
+    asyncio.create_task(period_watcher_loop())
 
 
 def main():
