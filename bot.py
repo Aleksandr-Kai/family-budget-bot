@@ -887,11 +887,13 @@ def init_db():
             )
         conn.execute("DROP TABLE budgets")
 
-    period_cols = {r["name"] for r in conn.execute("PRAGMA table_info(period_settings)")}
-    if "override_start" not in period_cols:
-        conn.execute("ALTER TABLE period_settings ADD COLUMN override_start TEXT")
-    if "override_anchor" not in period_cols:
-        conn.execute("ALTER TABLE period_settings ADD COLUMN override_anchor TEXT")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS period_starts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_date TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        )"""
+    )
 
     expense_cols = {r["name"] for r in conn.execute("PRAGMA table_info(expenses)")}
     if "added_by" not in expense_cols:
@@ -1086,60 +1088,62 @@ def _natural_period_start(now: datetime = None) -> str:
     return candidate.isoformat()
 
 
-def get_period_override():
+def register_period_start(start_date: str):
+    """Фиксирует фактическую дату начала отчётного периода в реестре.
+
+    Это авторитетный источник границы периода — в отличие от формулы
+    "день месяца", она не меняет задним числом смысл уже идущего периода,
+    если позже поменять настройку дня. Можно регистрировать дату и
+    заранее (например, следующую границу), она просто не будет действовать,
+    пока не наступит."""
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR IGNORE INTO period_starts (start_date, created_at) VALUES (?, ?)",
+        (start_date, datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    logger.info("Зарегистрировано начало отчётного периода: %s", start_date)
+
+
+def get_latest_period_start():
     conn = get_conn()
     row = conn.execute(
-        "SELECT override_start, override_anchor FROM period_settings WHERE id = 1"
+        "SELECT start_date FROM period_starts WHERE start_date <= ? ORDER BY start_date DESC LIMIT 1",
+        (datetime.now().isoformat(),),
     ).fetchone()
     conn.close()
-    if not row or not row["override_start"]:
-        return None
-    return {"start": row["override_start"], "anchor": row["override_anchor"]}
+    return row["start_date"] if row else None
 
 
-def set_period_override(start: str):
-    """Вручную задаёт начало ТЕКУЩЕГО периода (например, если формула
-    "день месяца" в этот раз дала неверную/слишком раннюю границу).
-    Поправка держится, пока формула сама не перейдёт на следующую
-    настоящую границу — тогда она самостоятельно перестаёт действовать."""
-    anchor = _natural_period_start()
+def get_next_registered_period_start():
     conn = get_conn()
-    conn.execute(
-        "UPDATE period_settings SET override_start = ?, override_anchor = ? WHERE id = 1",
-        (start, anchor),
-    )
-    conn.commit()
+    row = conn.execute(
+        "SELECT start_date FROM period_starts WHERE start_date > ? ORDER BY start_date ASC LIMIT 1",
+        (datetime.now().isoformat(),),
+    ).fetchone()
     conn.close()
-
-
-def clear_period_override():
-    conn = get_conn()
-    conn.execute(
-        "UPDATE period_settings SET override_start = NULL, override_anchor = NULL WHERE id = 1"
-    )
-    conn.commit()
-    conn.close()
+    return row["start_date"] if row else None
 
 
 def current_period_start() -> str:
-    """Дата начала текущего отчётного периода: ближайшее (в прошлом или
-    сегодня) число месяца, заданное как день начала периода — если только
-    оно не переопределено вручную (см. set_period_override)."""
-    natural = _natural_period_start()
-    override = get_period_override()
-    if override and override["anchor"] == natural:
-        return override["start"]
-    return natural
+    """Дата начала текущего отчётного периода — берётся из реестра
+    зарегистрированных начал (авторитетный источник). Формула "день
+    месяца" используется только как запасной вариант для самого первого
+    запуска, пока в реестре ещё ничего нет."""
+    latest = get_latest_period_start()
+    return latest if latest else _natural_period_start()
 
 
 def next_period_start() -> str:
-    """Дата начала СЛЕДУЮЩЕГО отчётного периода (идущего сразу за текущим).
-
-    Считается от "настоящей" (natural) границы, а не от ручной поправки
-    (override) — иначе при растянутом вручную периоде следующая граница
-    считалась бы от искусственно ранней даты."""
+    """Дата начала СЛЕДУЮЩЕГО отчётного периода. Если она уже явно
+    зарегистрирована заранее — берём её; иначе прикидываем по формуле
+    "день месяца" от текущей границы (1-е число следующего месяца и т.п.)."""
+    registered = get_next_registered_period_start()
+    if registered:
+        return registered
     day = get_period_day()
-    cur = datetime.fromisoformat(_natural_period_start())
+    cur = datetime.fromisoformat(current_period_start())
     month = cur.month + 1 if cur.month < 12 else 1
     year = cur.year + 1 if cur.month == 12 else cur.year
     clamp = min(day, calendar.monthrange(year, month)[1])
@@ -1240,8 +1244,9 @@ async def warn_period_ending(next_start: str, days_left: int):
         name = r["display_name"] or str(r["chat_id"])
         lines.append(f"— {name}: остаток {r['amount'] - spent:g} сом")
     lines.append(
-        "\nВ новом периоде личные бюджеты обнулятся — не забудьте заново "
-        "указать свой остаток (/mybudget или в мини-аппе)."
+        "\nВ новом периоде личные бюджеты будут нулевыми, пока вы заново "
+        "не зададите свой остаток (/mybudget или в мини-аппе) — без этого "
+        "любая трата сразу уйдёт в минус."
     )
     await broadcast_message("\n".join(lines))
 
@@ -1259,6 +1264,15 @@ async def check_period_transition():
         if state["logged_start"] is not None:
             log_period_close(state["logged_start"], period_start)
             reset_all_personal_budgets()
+            # Сразу регистрируем следующую границу (1-е число следующего
+            # месяца), чтобы цепочка периодов продолжалась автоматически,
+            # без ручного вмешательства каждый месяц.
+            day = get_period_day()
+            cur = datetime.fromisoformat(period_start)
+            month = cur.month + 1 if cur.month < 12 else 1
+            year = cur.year + 1 if cur.month == 12 else cur.year
+            clamp = min(day, calendar.monthrange(year, month)[1])
+            register_period_start(datetime(year, month, clamp).isoformat())
         set_period_watch_state(period_start, None)
         state = {"logged_start": period_start, "warned_start": None}
 
