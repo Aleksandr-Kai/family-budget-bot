@@ -887,6 +887,12 @@ def init_db():
             )
         conn.execute("DROP TABLE budgets")
 
+    period_cols = {r["name"] for r in conn.execute("PRAGMA table_info(period_settings)")}
+    if "override_start" not in period_cols:
+        conn.execute("ALTER TABLE period_settings ADD COLUMN override_start TEXT")
+    if "override_anchor" not in period_cols:
+        conn.execute("ALTER TABLE period_settings ADD COLUMN override_anchor TEXT")
+
     expense_cols = {r["name"] for r in conn.execute("PRAGMA table_info(expenses)")}
     if "added_by" not in expense_cols:
         conn.execute("ALTER TABLE expenses ADD COLUMN added_by TEXT")
@@ -1063,11 +1069,11 @@ def set_base_currency(code: str):
     conn.close()
 
 
-def current_period_start() -> str:
-    """Дата начала текущего отчётного периода: ближайшее (в прошлом или
-    сегодня) число месяца, заданное как день начала периода."""
+def _natural_period_start(now: datetime = None) -> str:
+    """Дата начала периода по формуле "день месяца", без учёта ручной
+    поправки (override)."""
     day = get_period_day()
-    now = datetime.now()
+    now = now or datetime.now()
 
     def clamp_day(year: int, month: int) -> int:
         return min(day, calendar.monthrange(year, month)[1])
@@ -1080,10 +1086,60 @@ def current_period_start() -> str:
     return candidate.isoformat()
 
 
+def get_period_override():
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT override_start, override_anchor FROM period_settings WHERE id = 1"
+    ).fetchone()
+    conn.close()
+    if not row or not row["override_start"]:
+        return None
+    return {"start": row["override_start"], "anchor": row["override_anchor"]}
+
+
+def set_period_override(start: str):
+    """Вручную задаёт начало ТЕКУЩЕГО периода (например, если формула
+    "день месяца" в этот раз дала неверную/слишком раннюю границу).
+    Поправка держится, пока формула сама не перейдёт на следующую
+    настоящую границу — тогда она самостоятельно перестаёт действовать."""
+    anchor = _natural_period_start()
+    conn = get_conn()
+    conn.execute(
+        "UPDATE period_settings SET override_start = ?, override_anchor = ? WHERE id = 1",
+        (start, anchor),
+    )
+    conn.commit()
+    conn.close()
+
+
+def clear_period_override():
+    conn = get_conn()
+    conn.execute(
+        "UPDATE period_settings SET override_start = NULL, override_anchor = NULL WHERE id = 1"
+    )
+    conn.commit()
+    conn.close()
+
+
+def current_period_start() -> str:
+    """Дата начала текущего отчётного периода: ближайшее (в прошлом или
+    сегодня) число месяца, заданное как день начала периода — если только
+    оно не переопределено вручную (см. set_period_override)."""
+    natural = _natural_period_start()
+    override = get_period_override()
+    if override and override["anchor"] == natural:
+        return override["start"]
+    return natural
+
+
 def next_period_start() -> str:
-    """Дата начала СЛЕДУЮЩЕГО отчётного периода (идущего сразу за текущим)."""
+    """Дата начала СЛЕДУЮЩЕГО отчётного периода (идущего сразу за текущим).
+
+    Считается от "настоящей" (natural) границы, а не от ручной поправки
+    (override) — иначе при растянутом вручную периоде следующая граница
+    считалась бы от искусственно ранней даты."""
     day = get_period_day()
-    cur = datetime.fromisoformat(current_period_start())
+    cur = datetime.fromisoformat(_natural_period_start())
     month = cur.month + 1 if cur.month < 12 else 1
     year = cur.year + 1 if cur.month == 12 else cur.year
     clamp = min(day, calendar.monthrange(year, month)[1])
