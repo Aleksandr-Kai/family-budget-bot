@@ -1161,6 +1161,17 @@ def log_period_close(period_start: str, period_end: str):
     )
 
 
+def reset_all_personal_budgets():
+    """Обнуляет личные бюджеты всех — вызывается при старте нового отчётного
+    периода: каждый должен заново указать свой реальный остаток на начало
+    периода, а не наследовать цифру из прошлого периода."""
+    conn = get_conn()
+    conn.execute("UPDATE personal_budget SET amount = 0")
+    conn.commit()
+    conn.close()
+    logger.info("Личные бюджеты обнулены в начале нового отчётного периода")
+
+
 async def warn_period_ending(next_start: str, days_left: int):
     date_label = datetime.fromisoformat(next_start).strftime("%d.%m")
     period_start = current_period_start()
@@ -1172,12 +1183,17 @@ async def warn_period_ending(next_start: str, days_left: int):
         spent = get_spent_since_by_chat(r["chat_id"], period_start)
         name = r["display_name"] or str(r["chat_id"])
         lines.append(f"— {name}: остаток {r['amount'] - spent:g} сом")
+    lines.append(
+        "\nВ новом периоде личные бюджеты обнулятся — не забудьте заново "
+        "указать свой остаток (/mybudget или в мини-аппе)."
+    )
     await broadcast_message("\n".join(lines))
 
 
 async def check_period_transition():
     """Вызывается периодически: фиксирует закрытие прошедшего периода в
-    лог и один раз предупреждает о скором начале нового."""
+    лог, обнуляет личные бюджеты для нового периода и один раз
+    предупреждает о скором начале нового."""
     state = get_period_watch_state()
     period_start = current_period_start()
     nxt = next_period_start()
@@ -1186,6 +1202,7 @@ async def check_period_transition():
     if state["logged_start"] != period_start:
         if state["logged_start"] is not None:
             log_period_close(state["logged_start"], period_start)
+            reset_all_personal_budgets()
         set_period_watch_state(period_start, None)
         state = {"logged_start": period_start, "warned_start": None}
 
