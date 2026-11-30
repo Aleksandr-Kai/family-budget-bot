@@ -1219,6 +1219,28 @@ def log_period_close(period_start: str, period_end: str):
         shared_total - shared_spent,
         per_person,
     )
+    return {
+        "shared_total": shared_total,
+        "shared_spent": shared_spent,
+        "shared_remaining": shared_total - shared_spent,
+        "per_person": per_person,
+    }
+
+
+async def notify_period_started(closed_summary: dict, new_period_start: str):
+    date_label = datetime.fromisoformat(new_period_start).strftime("%d.%m.%Y")
+    lines = [f"🆕 Начался новый отчётный период (с {date_label})."]
+    lines.append(
+        f"\nИтоги прошлого периода — общий остаток: "
+        f"{closed_summary['shared_remaining']:g} сом."
+    )
+    for p in closed_summary["per_person"]:
+        lines.append(f"— {p['display_name']}: остаток был {p['remaining']:g} сом")
+    lines.append(
+        "\nЛичные бюджеты обнулены — задайте свой остаток заново "
+        "(/mybudget или в мини-аппе), иначе любая трата сразу уйдёт в минус."
+    )
+    await broadcast_message("\n".join(lines))
 
 
 def reset_all_personal_budgets():
@@ -1262,8 +1284,9 @@ async def check_period_transition():
 
     if state["logged_start"] != period_start:
         if state["logged_start"] is not None:
-            log_period_close(state["logged_start"], period_start)
+            closed_summary = log_period_close(state["logged_start"], period_start)
             reset_all_personal_budgets()
+            await notify_period_started(closed_summary, period_start)
             # Сразу регистрируем следующую границу (1-е число следующего
             # месяца), чтобы цепочка периодов продолжалась автоматически,
             # без ручного вмешательства каждый месяц.
