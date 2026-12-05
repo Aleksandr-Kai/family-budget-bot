@@ -1,6 +1,7 @@
 import asyncio
 import calendar
 import contextvars
+import difflib
 import html
 import json
 import logging
@@ -497,7 +498,7 @@ CATEGORY_KEYWORDS = {
     ],
     "Дом": [
         "домофон", "мышеловк", "файл-карман", "канцеляр", "ремонт",
-        "сантех", "лампочк", "батарейк",
+        "сантех", "лампочк", "батарейк", "бытхим", "хозтовар",
     ],
     "Здоровье": [
         "стрепсилс", "аптек", "лекарств", "витамин", "таблетк", "врач",
@@ -527,6 +528,78 @@ def guess_category_locally(description: str):
         if any(kw in text for kw in keywords):
             return category
     return None
+
+
+# Дополнение к CATEGORY_KEYWORDS: там хранятся обрезанные "корни" слов для
+# поиска подстрокой (например "круп", а не "крупа") — для сверки на похожесть
+# нужны полные слова, иначе "группа" сравнивается с обрубком "круп", а не с
+# "крупа", и сходство недооценивается.
+CANONICAL_ITEM_WORDS = frozenset([
+    "крупа", "хлеб", "вода", "молоко", "яйца", "сыр", "колбаса", "огурцы",
+    "помидоры", "лук", "перец", "лепёшка", "лепешка", "фасоль", "тыква",
+    "мандарины", "лимон", "бананы", "крылья", "ножки", "грудка", "кабачки",
+    "морковка", "форель", "овощи", "водка", "пиво", "вино", "печень",
+    "пакеты", "конфеты", "мясо", "рис", "сахар", "соль", "масло", "яблоки",
+    "виноград", "творог", "сметана", "йогурт", "жвачка", "картошка",
+    "картофель", "бытхимия", "хозтовары", "домофон", "мышеловка",
+    "канцелярия", "ремонт", "сантехника", "лампочка", "батарейки", "кофе",
+    "латте", "кафе", "столовая", "ресторан", "сендвич", "пирожное",
+    "тарталетка", "капучино", "обед", "ужин", "завтрак", "щербет", "такси",
+    "проезд", "автобус", "метро", "бензин", "заправка", "аптека",
+    "лекарства", "витамины", "таблетки", "стрижка", "маникюр", "одежда",
+    "обувь", "косметика", "требуха", "собака", "корм", "поводок",
+    "ошейник", "связь", "интернет", "тариф",
+])
+
+
+def get_known_description_words() -> frozenset:
+    """Самообучающийся словарь правдоподобных слов для трат: канонические
+    слова из категорий + реально использовавшиеся раньше описания трат.
+    Используется не как запрет, а как подсказка/автокоррекция для типичных
+    искажений голосового распознавания."""
+    conn = get_conn()
+    rows = conn.execute("SELECT DISTINCT description FROM expenses").fetchall()
+    conn.close()
+    words = set(CANONICAL_ITEM_WORDS)
+    for r in rows:
+        for w in re.findall(r"[а-яёa-z]+", r["description"].lower()):
+            if len(w) >= 3:
+                words.add(w)
+    return frozenset(words)
+
+
+def correct_suspicious_word(word: str):
+    """Проверяет одно слово (без уточняющего слова рядом) на похожесть на
+    словарь уже встречавшихся трат. Возвращает (слово, статус):
+    статус True — слово заменено на похожее из словаря (вероятное искажение
+    голосового распознавания, например "группа" -> "крупа"); статус False —
+    слово и так знакомое, менять не нужно; статус None — слово незнакомое и
+    ни на что похожее не найдено (ничего не выдумываем, но предупреждаем)."""
+    vocab = get_known_description_words()
+    lw = word.lower()
+    if lw in vocab:
+        return word, False
+    matches = difflib.get_close_matches(lw, vocab, n=1, cutoff=0.72)
+    if matches:
+        return matches[0], True
+    return word, None
+
+
+def review_single_word_description(description: str):
+    """Для описаний без уточняющего слова (ровно одно слово) проверяет его
+    по словарю и, если похоже на искажение распознавания, исправляет —
+    "в покупках не может быть «группы» без уточнения" и т.п. Возвращает
+    (итоговое_описание, заметка_для_пользователя_или_None)."""
+    words = description.split()
+    if len(words) != 1:
+        return description, None
+    original = words[0]
+    corrected, status = correct_suspicious_word(original)
+    if status is True:
+        return corrected, f"«{original}» распознано как «{corrected}»"
+    if status is None:
+        return description, f"не уверен(а) в слове «{original}», проверьте"
+    return description, None
 
 
 CATEGORY_SCHEMA = genai_types.Schema(
@@ -2391,10 +2464,13 @@ async def save_candidates_and_reply(
     who: str,
     candidates: list,
     failed: list,
+    notes: list = None,
 ):
     """Сохраняет распознанные траты (с учётом лимита личного бюджета) и
     отправляет пользователю сводку. `candidates` — список (tag, amount,
-    description), `failed` — нераспознанные фрагменты текста."""
+    description), `failed` — нераспознанные фрагменты текста, `notes` —
+    замечания об автокоррекции/неуверенности в отдельных словах (см.
+    review_single_word_description) — чтобы исправление не было "тихим"."""
     period_start = current_period_start()
     personal_budget = get_personal_budget(chat_id)
     remaining = None
@@ -2426,6 +2502,8 @@ async def save_candidates_and_reply(
         matched_shopping_items.extend(matches)
 
     reply_lines = [f"{tag} {fmt(a)} — {d}" for tag, a, d in accepted]
+    if notes:
+        reply_lines.append("ℹ️ " + "; ".join(notes))
     if failed:
         reply_lines.append("Не распознано: " + "; ".join(failed))
     if over_budget:
@@ -2566,10 +2644,15 @@ async def process_expense_text(
 
     saved = []
     failed = []
+    notes = []
     for line in text.splitlines():
         parsed = parse_expense_line(line)
         if parsed:
-            saved.append(parsed)
+            amount, description = parsed
+            description, note = review_single_word_description(description)
+            if note:
+                notes.append(note)
+            saved.append((amount, description))
         elif line.strip():
             failed.append(line.strip())
 
@@ -2581,14 +2664,18 @@ async def process_expense_text(
             pass
         ai_result = await parse_with_gemini("\n".join(failed))
         if ai_result:
-            ai_saved = ai_result
+            for amount, description in ai_result:
+                description, note = review_single_word_description(description)
+                if note:
+                    notes.append(note)
+                ai_saved.append((amount, description))
             failed = []
 
     if not saved and not ai_saved and not failed:
         return
 
     candidates = [("✅", a, d) for a, d in saved] + [("🤖", a, d) for a, d in ai_saved]
-    await save_candidates_and_reply(update, chat_id, who, candidates, failed)
+    await save_candidates_and_reply(update, chat_id, who, candidates, failed, notes)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
