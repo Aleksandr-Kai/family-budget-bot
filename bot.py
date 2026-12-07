@@ -2854,6 +2854,36 @@ async def process_expense_text(
     await save_candidates_and_reply(update, chat_id, who, candidates, failed, notes)
 
 
+def build_expense_summary_lines(chat_id: int, expense_ids: list) -> list:
+    """Строки вида исходного подтверждения ('✅ 80 — лепёшки (Продукты)') по
+    уже сохранённым тратам — используется, чтобы после правки показать не
+    голый факт ("исправлено: сумма 80"), а тот же отчёт целиком, но с уже
+    исправленными данными."""
+    rows = get_expenses_by_ids(expense_ids)
+    by_id = {r["id"]: r for r in rows}
+    lines = [
+        f"✅ {fmt(by_id[eid]['amount'])} — {by_id[eid]['description']} "
+        f"({by_id[eid]['category'] or 'Другое'})"
+        for eid in expense_ids
+        if eid in by_id
+    ]
+    period_start = current_period_start()
+    personal_budget = get_personal_budget(chat_id)
+    if personal_budget:
+        remaining = personal_budget["amount"] - get_spent_since_by_chat(chat_id, period_start)
+        lines.append(f"Остаток личного бюджета: {fmt(remaining)}")
+    return lines
+
+
+async def reply_with_corrected_summary(update: Update, chat_id: int, expense_ids: list):
+    """Отправляет 'Исправлено:' + отчёт по уже исправленным тратам, и
+    запоминает это новое сообщение за теми же expense_ids — чтобы можно
+    было поправить что-то ещё, ответив уже на него."""
+    lines = ["Исправлено:"] + build_expense_summary_lines(chat_id, expense_ids)
+    sent = await update.message.reply_text("\n".join(lines))
+    save_expense_message_map(chat_id, sent.message_id, expense_ids)
+
+
 async def try_handle_expense_correction_reply(update: Update, chat_id: int, text: str) -> bool:
     """Если сообщение — ответ (reply) на сообщение бота о добавленной трате
     и в нём распознана команда правки/удаления, выполняет её и возвращает
@@ -2873,7 +2903,7 @@ async def try_handle_expense_correction_reply(update: Update, chat_id: int, text
     if m:
         new_amount = float(m.group(1).replace(",", "."))
         correct_expenses_amount(expense_ids, new_amount)
-        await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
         return True
 
     m = CORRECT_CATEGORY_REPLY_RE.match(stripped)
@@ -2886,14 +2916,14 @@ async def try_handle_expense_correction_reply(update: Update, chat_id: int, text
             )
             return True
         correct_expenses_category(expense_ids, category)
-        await update.message.reply_text(f"Исправлено: категория «{category}».")
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
         return True
 
     m = CORRECT_DESCRIPTION_REPLY_RE.match(stripped)
     if m:
         new_description = m.group(1).strip(" .")
         await correct_expenses_description(expense_ids, new_description)
-        await update.message.reply_text(f"Исправлено: {new_description}.")
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
         return True
 
     m = CORRECT_EXPENSE_REPLY_RE.match(stripped)
@@ -2905,10 +2935,9 @@ async def try_handle_expense_correction_reply(update: Update, chat_id: int, text
             new_amount = None
         if new_amount is not None:
             correct_expenses_amount(expense_ids, new_amount)
-            await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
         else:
             await correct_expenses_description(expense_ids, raw_value)
-            await update.message.reply_text(f"Исправлено: {raw_value}.")
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
         return True
 
     if DELETE_EXPENSE_REPLY_RE.match(stripped):
