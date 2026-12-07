@@ -1620,6 +1620,55 @@ async def correct_expenses_description(expense_ids: list, new_description: str):
     )
 
 
+def correct_expenses_amount(expense_ids: list, new_amount: float):
+    if not expense_ids:
+        return
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(
+        f"UPDATE expenses SET amount = ? WHERE id IN ({placeholders})",
+        [new_amount] + expense_ids,
+    )
+    conn.commit()
+    conn.close()
+    logger.info("Исправлена сумма трат по ответу пользователя: id=%s -> %s", expense_ids, new_amount)
+
+
+def resolve_category_name(raw: str):
+    """Сопоставляет введённое пользователем название категории ('исправь
+    категорию на продукты') с одной из CATEGORIES — без учёта регистра и с
+    допуском на небольшую опечатку. Возвращает None, если ни одна категория
+    не похожа достаточно сильно (тогда НЕ угадываем)."""
+    low = raw.strip().lower()
+    for c in CATEGORIES:
+        if c.lower() == low:
+            return c
+    lowered = [c.lower() for c in CATEGORIES]
+    matches = difflib.get_close_matches(low, lowered, n=1, cutoff=0.72)
+    if matches:
+        return CATEGORIES[lowered.index(matches[0])]
+    return None
+
+
+def correct_expenses_category(expense_ids: list, category_name: str):
+    if not expense_ids:
+        return
+    category_id = get_or_create_category_id(category_name)
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(
+        f"UPDATE expenses SET category_id = ? WHERE id IN ({placeholders})",
+        [category_id] + expense_ids,
+    )
+    conn.commit()
+    conn.close()
+    logger.info(
+        "Исправлена категория трат по ответу пользователя: id=%s -> %s",
+        expense_ids,
+        category_name,
+    )
+
+
 def get_expenses(since: str = None, until: str = None):
     conn = get_conn()
     base_query = (
@@ -2590,7 +2639,10 @@ async def save_candidates_and_reply(
         new_expense_ids.append(add_expense(chat_id, who, amount, description, category))
         matched_shopping_items.extend(matches)
 
-    reply_lines = [f"{tag} {fmt(a)} — {d}" for tag, a, d in accepted]
+    reply_lines = [
+        f"{tag} {fmt(a)} — {d} ({cat})"
+        for (tag, a, d), cat in zip(accepted, categories)
+    ]
     if notes:
         reply_lines.append("ℹ️ " + "; ".join(notes))
     if failed:
@@ -2609,8 +2661,11 @@ async def save_candidates_and_reply(
         reply_lines.append(f"Остаток личного бюджета: {fmt(remaining)}")
 
     if notes:
-        reply_lines.append("Если что-то распознано неверно — ответьте на это "
-                            "сообщение «удали» или «исправь на …».")
+        reply_lines.append(
+            "Если что-то распознано неверно — ответьте на это сообщение "
+            "«удали», «исправь сумму на …», «исправь название на …» или "
+            "«исправь категорию на …»."
+        )
 
     if reply_lines:
         sent = await update.message.reply_text("\n".join(reply_lines))
@@ -2637,9 +2692,24 @@ DELETE_PREFIX_RE = re.compile(
 )
 
 # Ответ (reply) на сообщение бота про добавленную трату — "удали"/"исправь
-# на ...": правка уже сохранённой записи, см. handle_text.
+# на ...": правка уже сохранённой записи, см. handle_text. Проверяются по
+# порядку: сначала конкретное поле (сумма/название/категория), и только
+# если поле не названо явно — общий вариант "исправь на ..." (угадываем по
+# содержимому: число -> сумма, иначе -> название).
+CORRECT_AMOUNT_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+сумму\s+на\s+(\d+(?:[.,]\d+)?)\s*[.!]*$",
+    re.IGNORECASE,
+)
+CORRECT_CATEGORY_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+категори[юя]\s+на\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+CORRECT_DESCRIPTION_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+(?:название|описание|товар|услугу|покупку|слово)\s+на\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
 CORRECT_EXPENSE_REPLY_RE = re.compile(
-    rf"^{_FILLER}(?:исправь|поменяй|замени)(?:\s+(?:описание|слово))?\s+на\s+(.+)$",
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+на\s+(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 DELETE_EXPENSE_REPLY_RE = re.compile(
@@ -2797,12 +2867,49 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         expense_ids = get_expense_ids_for_message(chat_id, reply_to.message_id)
         if expense_ids:
             stripped = text.strip()
-            m = CORRECT_EXPENSE_REPLY_RE.match(stripped)
+
+            m = CORRECT_AMOUNT_REPLY_RE.match(stripped)
+            if m:
+                new_amount = float(m.group(1).replace(",", "."))
+                correct_expenses_amount(expense_ids, new_amount)
+                await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
+                return
+
+            m = CORRECT_CATEGORY_REPLY_RE.match(stripped)
+            if m:
+                raw_category = m.group(1).strip(" .")
+                category = resolve_category_name(raw_category)
+                if not category:
+                    await update.message.reply_text(
+                        "Не знаю такой категории. Доступные: " + ", ".join(CATEGORIES)
+                    )
+                    return
+                correct_expenses_category(expense_ids, category)
+                await update.message.reply_text(f"Исправлено: категория «{category}».")
+                return
+
+            m = CORRECT_DESCRIPTION_REPLY_RE.match(stripped)
             if m:
                 new_description = m.group(1).strip(" .")
                 await correct_expenses_description(expense_ids, new_description)
                 await update.message.reply_text(f"Исправлено: {new_description}.")
                 return
+
+            m = CORRECT_EXPENSE_REPLY_RE.match(stripped)
+            if m:
+                raw_value = m.group(1).strip(" .")
+                try:
+                    new_amount = float(raw_value.replace(",", "."))
+                except ValueError:
+                    new_amount = None
+                if new_amount is not None:
+                    correct_expenses_amount(expense_ids, new_amount)
+                    await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
+                else:
+                    await correct_expenses_description(expense_ids, raw_value)
+                    await update.message.reply_text(f"Исправлено: {raw_value}.")
+                return
+
             if DELETE_EXPENSE_REPLY_RE.match(stripped):
                 delete_expenses_by_ids(expense_ids)
                 await update.message.reply_text("Удалено.")
