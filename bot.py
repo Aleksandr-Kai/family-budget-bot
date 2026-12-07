@@ -943,6 +943,15 @@ def init_db():
             created_at TEXT NOT NULL
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS expense_message_map (
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            expense_ids TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (chat_id, message_id)
+        )"""
+    )
 
     # Миграция со старой схемы (отдельный бюджет/траты на каждый chat_id)
     # на общий семейный бюджет и общую историю трат.
@@ -1523,13 +1532,92 @@ def get_categories() -> list:
 def add_expense(chat_id: int, added_by: str, amount: float, description: str, category: str = None):
     category_id = get_or_create_category_id(category) if category else None
     conn = get_conn()
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO expenses (chat_id, added_by, amount, description, created_at, category_id) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (chat_id, added_by, amount, description, datetime.now().isoformat(), category_id),
     )
     conn.commit()
+    new_id = cur.lastrowid
     conn.close()
+    return new_id
+
+
+def save_expense_message_map(chat_id: int, message_id: int, expense_ids: list):
+    """Запоминает, какие id трат описывает конкретное сообщение бота —
+    чтобы ответ пользователя ("удали", "исправь на ...") на это сообщение
+    можно было применить к нужным записям, а не угадывать."""
+    if not expense_ids:
+        return
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO expense_message_map (chat_id, message_id, expense_ids, created_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(chat_id, message_id) DO UPDATE SET expense_ids=excluded.expense_ids""",
+        (chat_id, message_id, json.dumps(expense_ids), datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_expense_ids_for_message(chat_id: int, message_id: int):
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT expense_ids FROM expense_message_map WHERE chat_id = ? AND message_id = ?",
+        (chat_id, message_id),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    return json.loads(row["expense_ids"])
+
+
+def get_expenses_by_ids(expense_ids: list):
+    if not expense_ids:
+        return []
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    rows = conn.execute(
+        f"SELECT e.id, e.amount, e.description, e.added_by, e.created_at, c.name AS category "
+        f"FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
+        f"WHERE e.id IN ({placeholders})",
+        expense_ids,
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def delete_expenses_by_ids(expense_ids: list):
+    if not expense_ids:
+        return
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(f"DELETE FROM expenses WHERE id IN ({placeholders})", expense_ids)
+    conn.commit()
+    conn.close()
+    logger.info("Удалены траты по ответу пользователя: id=%s", expense_ids)
+
+
+async def correct_expenses_description(expense_ids: list, new_description: str):
+    """Переписывает описание (и пересчитывает категорию) для трат — когда
+    пользователь отвечает на сообщение бота 'исправь на ...'."""
+    if not expense_ids:
+        return
+    category = await determine_category(new_description)
+    category_id = get_or_create_category_id(category)
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(
+        f"UPDATE expenses SET description = ?, category_id = ? WHERE id IN ({placeholders})",
+        [new_description, category_id] + expense_ids,
+    )
+    conn.commit()
+    conn.close()
+    logger.info(
+        "Исправлено описание трат по ответу пользователя: id=%s -> %s",
+        expense_ids,
+        new_description,
+    )
 
 
 def get_expenses(since: str = None, until: str = None):
@@ -2497,8 +2585,9 @@ async def save_candidates_and_reply(
         *(mark_matching_shopping_items_done(description) for _, _, description in accepted)
     )
     matched_shopping_items = []
+    new_expense_ids = []
     for (tag, amount, description), category, matches in zip(accepted, categories, shopping_matches):
-        add_expense(chat_id, who, amount, description, category)
+        new_expense_ids.append(add_expense(chat_id, who, amount, description, category))
         matched_shopping_items.extend(matches)
 
     reply_lines = [f"{tag} {fmt(a)} — {d}" for tag, a, d in accepted]
@@ -2519,8 +2608,14 @@ async def save_candidates_and_reply(
     if accepted and remaining is not None:
         reply_lines.append(f"Остаток личного бюджета: {fmt(remaining)}")
 
+    if notes:
+        reply_lines.append("Если что-то распознано неверно — ответьте на это "
+                            "сообщение «удали» или «исправь на …».")
+
     if reply_lines:
-        await update.message.reply_text("\n".join(reply_lines))
+        sent = await update.message.reply_text("\n".join(reply_lines))
+        if new_expense_ids:
+            save_expense_message_map(chat_id, sent.message_id, new_expense_ids)
 
     if matched_shopping_items:
         await notify_if_shopping_list_cleared()
@@ -2539,6 +2634,17 @@ DONE_LIST_PREFIX_RE = re.compile(
 )
 DELETE_PREFIX_RE = re.compile(
     rf"^{_FILLER}удали(?:ть)? из списка\b[\s,:;\-–—]*(.+)$", re.IGNORECASE | re.DOTALL
+)
+
+# Ответ (reply) на сообщение бота про добавленную трату — "удали"/"исправь
+# на ...": правка уже сохранённой записи, см. handle_text.
+CORRECT_EXPENSE_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)(?:\s+(?:описание|слово))?\s+на\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+DELETE_EXPENSE_REPLY_RE = re.compile(
+    rf"^{_FILLER}удали(?:ть)?(?:\s+(?:это|её|эту запись|эту трату|запись|трату))?\s*[.!]*$",
+    re.IGNORECASE,
 )
 # Разделители пунктов списка: запятая, перенос строки или отдельное слово "и"
 # ("бельевую верёвку и бэйдж" — это два пункта, не один).
@@ -2685,6 +2791,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current_chat_id.set(chat_id)
     who = display_name(update.effective_user)
     text = update.message.text or ""
+
+    reply_to = update.message.reply_to_message
+    if reply_to and reply_to.from_user and reply_to.from_user.is_bot:
+        expense_ids = get_expense_ids_for_message(chat_id, reply_to.message_id)
+        if expense_ids:
+            stripped = text.strip()
+            m = CORRECT_EXPENSE_REPLY_RE.match(stripped)
+            if m:
+                new_description = m.group(1).strip(" .")
+                await correct_expenses_description(expense_ids, new_description)
+                await update.message.reply_text(f"Исправлено: {new_description}.")
+                return
+            if DELETE_EXPENSE_REPLY_RE.match(stripped):
+                delete_expenses_by_ids(expense_ids)
+                await update.message.reply_text("Удалено.")
+                return
 
     menu_actions = {
         MENU_TODAY: today_expenses,
