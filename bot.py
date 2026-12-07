@@ -2854,6 +2854,71 @@ async def process_expense_text(
     await save_candidates_and_reply(update, chat_id, who, candidates, failed, notes)
 
 
+async def try_handle_expense_correction_reply(update: Update, chat_id: int, text: str) -> bool:
+    """Если сообщение — ответ (reply) на сообщение бота о добавленной трате
+    и в нём распознана команда правки/удаления, выполняет её и возвращает
+    True. Общее для текстовых и голосовых сообщений (голосовое, отправленное
+    reply'ем на подтверждение, должно восприниматься так же, см.
+    handle_voice)."""
+    reply_to = update.message.reply_to_message
+    if not (reply_to and reply_to.from_user and reply_to.from_user.is_bot):
+        return False
+    expense_ids = get_expense_ids_for_message(chat_id, reply_to.message_id)
+    if not expense_ids:
+        return False
+
+    stripped = text.strip()
+
+    m = CORRECT_AMOUNT_REPLY_RE.match(stripped)
+    if m:
+        new_amount = float(m.group(1).replace(",", "."))
+        correct_expenses_amount(expense_ids, new_amount)
+        await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
+        return True
+
+    m = CORRECT_CATEGORY_REPLY_RE.match(stripped)
+    if m:
+        raw_category = m.group(1).strip(" .")
+        category = resolve_category_name(raw_category)
+        if not category:
+            await update.message.reply_text(
+                "Не знаю такой категории. Доступные: " + ", ".join(CATEGORIES)
+            )
+            return True
+        correct_expenses_category(expense_ids, category)
+        await update.message.reply_text(f"Исправлено: категория «{category}».")
+        return True
+
+    m = CORRECT_DESCRIPTION_REPLY_RE.match(stripped)
+    if m:
+        new_description = m.group(1).strip(" .")
+        await correct_expenses_description(expense_ids, new_description)
+        await update.message.reply_text(f"Исправлено: {new_description}.")
+        return True
+
+    m = CORRECT_EXPENSE_REPLY_RE.match(stripped)
+    if m:
+        raw_value = m.group(1).strip(" .")
+        try:
+            new_amount = float(raw_value.replace(",", "."))
+        except ValueError:
+            new_amount = None
+        if new_amount is not None:
+            correct_expenses_amount(expense_ids, new_amount)
+            await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
+        else:
+            await correct_expenses_description(expense_ids, raw_value)
+            await update.message.reply_text(f"Исправлено: {raw_value}.")
+        return True
+
+    if DELETE_EXPENSE_REPLY_RE.match(stripped):
+        delete_expenses_by_ids(expense_ids)
+        await update.message.reply_text("Удалено.")
+        return True
+
+    return False
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_access(update, context):
         return
@@ -2862,58 +2927,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     who = display_name(update.effective_user)
     text = update.message.text or ""
 
-    reply_to = update.message.reply_to_message
-    if reply_to and reply_to.from_user and reply_to.from_user.is_bot:
-        expense_ids = get_expense_ids_for_message(chat_id, reply_to.message_id)
-        if expense_ids:
-            stripped = text.strip()
-
-            m = CORRECT_AMOUNT_REPLY_RE.match(stripped)
-            if m:
-                new_amount = float(m.group(1).replace(",", "."))
-                correct_expenses_amount(expense_ids, new_amount)
-                await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
-                return
-
-            m = CORRECT_CATEGORY_REPLY_RE.match(stripped)
-            if m:
-                raw_category = m.group(1).strip(" .")
-                category = resolve_category_name(raw_category)
-                if not category:
-                    await update.message.reply_text(
-                        "Не знаю такой категории. Доступные: " + ", ".join(CATEGORIES)
-                    )
-                    return
-                correct_expenses_category(expense_ids, category)
-                await update.message.reply_text(f"Исправлено: категория «{category}».")
-                return
-
-            m = CORRECT_DESCRIPTION_REPLY_RE.match(stripped)
-            if m:
-                new_description = m.group(1).strip(" .")
-                await correct_expenses_description(expense_ids, new_description)
-                await update.message.reply_text(f"Исправлено: {new_description}.")
-                return
-
-            m = CORRECT_EXPENSE_REPLY_RE.match(stripped)
-            if m:
-                raw_value = m.group(1).strip(" .")
-                try:
-                    new_amount = float(raw_value.replace(",", "."))
-                except ValueError:
-                    new_amount = None
-                if new_amount is not None:
-                    correct_expenses_amount(expense_ids, new_amount)
-                    await update.message.reply_text(f"Исправлено: сумма {fmt(new_amount)}.")
-                else:
-                    await correct_expenses_description(expense_ids, raw_value)
-                    await update.message.reply_text(f"Исправлено: {raw_value}.")
-                return
-
-            if DELETE_EXPENSE_REPLY_RE.match(stripped):
-                delete_expenses_by_ids(expense_ids)
-                await update.message.reply_text("Удалено.")
-                return
+    if await try_handle_expense_correction_reply(update, chat_id, text):
+        return
 
     menu_actions = {
         MENU_TODAY: today_expenses,
@@ -3033,6 +3048,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not text:
         await update.message.reply_text("Не расслышал ничего в этом голосовом.")
+        return
+
+    if await try_handle_expense_correction_reply(update, chat_id, text):
         return
 
     await process_expense_text(update, context, chat_id, who, text)
