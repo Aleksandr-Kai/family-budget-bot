@@ -215,6 +215,23 @@ TOOL_GET_BALANCE = genai_types.FunctionDeclaration(
     parameters=genai_types.Schema(type=genai_types.Type.OBJECT, properties={}),
 )
 
+TOOL_GET_BUDGET_HISTORY = genai_types.FunctionDeclaration(
+    name="get_budget_history",
+    description=(
+        "Показать историю изменений личного бюджета пользователя: когда и сколько "
+        "добавлялось, вычиталось, переводилось или обнулялось при смене отчётного периода."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "limit": genai_types.Schema(
+                type=genai_types.Type.INTEGER,
+                description="Сколько последних записей показать (по умолчанию 10)",
+            ),
+        },
+    ),
+)
+
 TOOL_SET_PERSONAL_BUDGET = genai_types.FunctionDeclaration(
     name="set_personal_budget",
     description=(
@@ -301,6 +318,7 @@ ALL_TOOLS = genai_types.Tool(
         TOOL_DELETE_SHOPPING_ITEMS,
         TOOL_GET_SHOPPING_LIST,
         TOOL_GET_BALANCE,
+        TOOL_GET_BUDGET_HISTORY,
         TOOL_CREATE_CATEGORY,
         TOOL_SET_PERSONAL_BUDGET,
         TOOL_TRANSFER_PERSONAL_BUDGET,
@@ -519,6 +537,22 @@ async def _tool_get_balance(chat_id: int, who: str, args: dict) -> dict:
     return result
 
 
+async def _tool_get_budget_history(chat_id: int, who: str, args: dict) -> dict:
+    limit = int(args.get("limit") or 10)
+    rows = bot.get_budget_history(chat_id=chat_id, limit=limit)
+    history = [
+        {
+            "change_amount": r["change_amount"],
+            "new_amount": r["new_amount"],
+            "reason": r["reason"],
+            "counterparty_name": r["counterparty_name"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+    return {"ok": True, "history": history}
+
+
 async def _tool_delete_shopping_items(chat_id: int, who: str, args: dict) -> dict:
     names = [str(i).strip() for i in args["items"] if str(i).strip()]
     deleted = []
@@ -680,6 +714,7 @@ TOOL_IMPL = {
     "delete_shopping_items": _tool_delete_shopping_items,
     "get_shopping_list": _tool_get_shopping_list,
     "get_balance": _tool_get_balance,
+    "get_budget_history": _tool_get_budget_history,
     "create_category": _tool_create_category,
     "set_personal_budget": _tool_set_personal_budget,
     "transfer_personal_budget": _tool_transfer_personal_budget,

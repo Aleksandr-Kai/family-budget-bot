@@ -41,7 +41,7 @@ from telegram.ext import (
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "money_control.db")
+DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "money_control.db")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -943,6 +943,20 @@ def init_db():
         conn.execute("INSERT OR IGNORE INTO categories (name) VALUES (?)", (name,))
 
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS budget_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            display_name TEXT,
+            change_amount REAL NOT NULL,
+            new_amount REAL NOT NULL,
+            reason TEXT NOT NULL,
+            counterparty_chat_id INTEGER,
+            counterparty_name TEXT,
+            created_at TEXT NOT NULL
+        )"""
+    )
+
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS category_cache (
             description TEXT PRIMARY KEY,
             category_id INTEGER NOT NULL REFERENCES categories(id)
@@ -1343,10 +1357,14 @@ def reset_all_personal_budgets():
     """Обнуляет личные бюджеты всех — вызывается при старте нового отчётного
     периода: каждый должен заново указать свой реальный остаток на начало
     периода, а не наследовать цифру из прошлого периода."""
+    previous_rows = get_all_personal_budgets()
     conn = get_conn()
     conn.execute("UPDATE personal_budget SET amount = 0")
     conn.commit()
     conn.close()
+    for r in previous_rows:
+        if r["amount"]:
+            log_budget_change(r["chat_id"], r["display_name"], -r["amount"], 0.0, "period_reset")
     logger.info("Личные бюджеты обнулены в начале нового отчётного периода")
 
 
@@ -1409,8 +1427,48 @@ async def period_watcher_loop():
         await asyncio.sleep(6 * 3600)
 
 
+def log_budget_change(
+    chat_id: int,
+    display_name_: str,
+    change_amount: float,
+    new_amount: float,
+    reason: str,
+    counterparty_chat_id: int = None,
+    counterparty_name: str = None,
+):
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO budget_history
+           (chat_id, display_name, change_amount, new_amount, reason,
+            counterparty_chat_id, counterparty_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            chat_id, display_name_, change_amount, new_amount, reason,
+            counterparty_chat_id, counterparty_name, datetime.now().isoformat(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_budget_history(chat_id: int = None, limit: int = 20) -> list:
+    conn = get_conn()
+    if chat_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM budget_history WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM budget_history ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    conn.close()
+    return rows
+
+
 def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
     previous = get_personal_budget(chat_id)
+    previous_amount = previous["amount"] if previous else 0.0
     conn = get_conn()
     conn.execute(
         """INSERT INTO personal_budget (chat_id, amount, start_date, display_name)
@@ -1421,6 +1479,10 @@ def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
     )
     conn.commit()
     conn.close()
+    log_budget_change(
+        chat_id, display_name_, amount - previous_amount, amount,
+        "set" if previous is None else "adjust",
+    )
     logger.info(
         "Изменение личного бюджета: chat_id=%s, кто=%s, было=%s, стало=%s",
         chat_id,
@@ -1505,6 +1567,14 @@ def transfer_personal_budget(from_chat_id: int, to_chat_id: int, amount: float):
     )
     conn.commit()
     conn.close()
+    log_budget_change(
+        from_chat_id, sender["display_name"], -amount, sender["amount"] - amount,
+        "transfer_out", to_chat_id, receiver["display_name"],
+    )
+    log_budget_change(
+        to_chat_id, receiver["display_name"], amount, receiver["amount"] + amount,
+        "transfer_in", from_chat_id, sender["display_name"],
+    )
     logger.info(
         "Перевод личного бюджета: %s -> %s, сумма=%s", from_chat_id, to_chat_id, amount
     )
