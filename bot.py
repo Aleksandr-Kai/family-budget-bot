@@ -3155,6 +3155,17 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    receipt_text = (
+        "[Распознано на фото чека, это не слова пользователя, а результат OCR — "
+        "обработай как список трат:]\n"
+        + "\n".join(f"- {description} — {fmt(amount)}" for amount, description in result)
+        + "\nЗапиши каждую позицию через record_expense (подбери категорию по смыслу "
+        "для каждой; если подходящей категории нет — сначала вызови create_category). "
+        "Когда всё записано, коротко подтверди результат одним сообщением."
+    )
+    if await try_handle_with_agent(update, chat_id, who, receipt_text):
+        return
+
     candidates = [("🤖", a, d) for a, d in result]
     await save_candidates_and_reply(update, chat_id, who, candidates, [])
 
