@@ -182,6 +182,16 @@ ALL_TOOLS = genai_types.Tool(
 
 
 # ---------------------------------------------------------------------------
+# Защита от денежных ошибок: разумные границы суммы траты. Инструменты,
+# которые двигают деньги между людьми (перевод/установка личного бюджета),
+# агенту намеренно не описаны выше — только просмотр и мелкая правка/запись
+# своих же трат и список покупок.
+# ---------------------------------------------------------------------------
+
+MAX_REASONABLE_EXPENSE_AMOUNT = 50000
+
+
+# ---------------------------------------------------------------------------
 # Реализация инструментов — тонкие обёртки над существующими функциями bot.py.
 # Каждая принимает (chat_id, who, args) и возвращает JSON-совместимый dict.
 # ---------------------------------------------------------------------------
@@ -189,6 +199,15 @@ ALL_TOOLS = genai_types.Tool(
 
 async def _tool_record_expense(chat_id: int, who: str, args: dict) -> dict:
     amount = float(args["amount"])
+    if amount <= 0 or amount > MAX_REASONABLE_EXPENSE_AMOUNT:
+        return {
+            "ok": False,
+            "error": (
+                f"Сумма {amount} выглядит подозрительно (должна быть больше 0 и не "
+                f"больше {MAX_REASONABLE_EXPENSE_AMOUNT}). Переспроси у пользователя сумму, "
+                "не записывай трату."
+            ),
+        }
     description = str(args["description"]).strip()
     category = args.get("category") or await bot.determine_category(description)
     expense_id = bot.add_expense(chat_id, who, amount, description, category)
@@ -325,9 +344,20 @@ AGENT_SYSTEM_INSTRUCTION = (
 async def agent_turn(chat_id: int, who: str, user_text: str, max_tool_rounds: int = 4) -> str:
     """Один ход диалога с агентом: от сообщения пользователя до финального текста.
 
-    Выполняет цикл "модель -> вызов инструмента -> результат -> модель" пока
-    модель не вернёт обычный текстовый ответ (или не кончится лимит раундов).
+    Всегда возвращает текст, никогда не бросает исключение — вызывающий код
+    (bot.py) передаёт сообщение сюда безвозвратно: если тут что-то пошло не
+    так, повторная обработка тем же сообщением старой логикой привела бы к
+    задвоению записи, поэтому ошибки гасятся здесь и превращаются в обычный
+    ответ пользователю.
     """
+    try:
+        return await _agent_turn_inner(chat_id, who, user_text, max_tool_rounds)
+    except Exception:
+        logger.exception("agent_turn failed for chat_id=%s", chat_id)
+        return "Что-то пошло не так на стороне ИИ-агента. Попробуй переформулировать или повторить чуть позже."
+
+
+async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rounds: int) -> str:
     if not bot.gemini_client:
         return "ИИ-агент недоступен: не задан GEMINI_API_KEY."
 

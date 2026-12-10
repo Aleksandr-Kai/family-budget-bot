@@ -61,6 +61,16 @@ DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 # как запасной — автоматически, без дополнительной настройки.
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 
+# Экспериментальный ИИ-агент (agent_core.py, function calling вместо
+# жёстких regex-команд) — выключен по умолчанию. Включается точечно, по
+# конкретным chat_id, через .env, без изменений в коде:
+#   AGENT_MODE_ENABLED=1
+#   AGENT_MODE_CHAT_IDS=204353957,5247323435
+AGENT_MODE_ENABLED = os.getenv("AGENT_MODE_ENABLED", "0").strip() == "1"
+AGENT_MODE_CHAT_IDS = {
+    int(x) for x in os.getenv("AGENT_MODE_CHAT_IDS", "").split(",") if x.strip().lstrip("-").isdigit()
+}
+
 # Пауз между повторными попытками при перегрузке Gemini (503) — сама
 # перегрузка почти всегда временная (со стороны Google), поэтому вместо
 # немедленного отказа ждём и пробуем снова, пока не кончатся попытки.
@@ -2952,6 +2962,22 @@ async def try_handle_expense_correction_reply(update: Update, chat_id: int, text
     return False
 
 
+async def try_handle_with_agent(update: Update, chat_id: int, who: str, text: str) -> bool:
+    """Если для этого chat_id включён экспериментальный ИИ-агент — отдаёт ему
+    сообщение целиком и возвращает True. Внутри agent_core.agent_turn любые
+    ошибки уже превращены в обычный текстовый ответ, поэтому здесь это не
+    нужно подхватывать: если вернули True, сообщением больше никто не
+    занимается (иначе старая логика задвоила бы запись траты)."""
+    if not AGENT_MODE_ENABLED or chat_id not in AGENT_MODE_CHAT_IDS:
+        return False
+    import agent_core
+
+    agent_core.init_agent_db()
+    reply = await agent_core.agent_turn(chat_id, who, text)
+    await update.message.reply_text(reply, reply_markup=MAIN_MENU_KEYBOARD)
+    return True
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_access(update, context):
         return
@@ -2997,6 +3023,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "+ или -, чтобы изменить текущий бюджет) или нажмите «Отмена».",
             reply_markup=CANCEL_KEYBOARD,
         )
+        return
+
+    if await try_handle_with_agent(update, chat_id, who, text):
         return
 
     await process_expense_text(update, context, chat_id, who, text)
@@ -3084,6 +3113,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if await try_handle_expense_correction_reply(update, chat_id, text):
+        return
+
+    if await try_handle_with_agent(update, chat_id, who, text):
         return
 
     await process_expense_text(update, context, chat_id, who, text)
