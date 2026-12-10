@@ -80,8 +80,14 @@ TOOL_RECORD_EXPENSE = genai_types.FunctionDeclaration(
             ),
             "category": genai_types.Schema(
                 type=genai_types.Type.STRING,
-                description="Категория (если пользователь явно её назвал), иначе не передавай поле",
-                enum=bot.CATEGORIES,
+                description=(
+                    "Категория — только если пользователь явно её назвал, и только одна из "
+                    "уже существующих категорий (см. системную инструкцию). Если нужной "
+                    "категории нет в списке — не придумывай и не передавай сюда новое "
+                    "название, сначала создай категорию через create_category. Если "
+                    "пользователь категорию не называл — не передавай поле вовсе, "
+                    "определится автоматически."
+                ),
             ),
         },
         required=["amount", "description"],
@@ -122,7 +128,13 @@ TOOL_EDIT_EXPENSE = genai_types.FunctionDeclaration(
             ),
             "new_amount": genai_types.Schema(type=genai_types.Type.NUMBER),
             "new_description": genai_types.Schema(type=genai_types.Type.STRING),
-            "new_category": genai_types.Schema(type=genai_types.Type.STRING, enum=bot.CATEGORIES),
+            "new_category": genai_types.Schema(
+                type=genai_types.Type.STRING,
+                description=(
+                    "Новая категория — только одна из уже существующих (см. системную "
+                    "инструкцию). Если нужной нет — сначала вызови create_category."
+                ),
+            ),
         },
     ),
 )
@@ -188,6 +200,33 @@ TOOL_GET_BALANCE = genai_types.FunctionDeclaration(
     parameters=genai_types.Schema(type=genai_types.Type.OBJECT, properties={}),
 )
 
+TOOL_CREATE_CATEGORY = genai_types.FunctionDeclaration(
+    name="create_category",
+    description=(
+        "Создать новую категорию трат. Инструмент сам проверяет, нет ли уже "
+        "похожей по смыслу категории среди существующих. Если похожая найдена, "
+        "вернёт needs_confirmation=true, название похожей категории и причину — "
+        "в этом случае категория НЕ создаётся, а тебе нужно пересказать это "
+        "пользователю и спросить, создавать ли всё равно отдельную новую, или "
+        "использовать существующую. Если пользователь подтвердит создание — "
+        "вызови этот же инструмент повторно с confirm=true."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "name": genai_types.Schema(type=genai_types.Type.STRING, description="Название новой категории"),
+            "confirm": genai_types.Schema(
+                type=genai_types.Type.BOOLEAN,
+                description=(
+                    "true только если пользователь уже подтвердил создание после "
+                    "предупреждения о похожей категории"
+                ),
+            ),
+        },
+        required=["name"],
+    ),
+)
+
 ALL_TOOLS = genai_types.Tool(
     function_declarations=[
         TOOL_RECORD_EXPENSE,
@@ -198,6 +237,7 @@ ALL_TOOLS = genai_types.Tool(
         TOOL_MARK_SHOPPING_DONE,
         TOOL_GET_SHOPPING_LIST,
         TOOL_GET_BALANCE,
+        TOOL_CREATE_CATEGORY,
     ]
 )
 
@@ -218,6 +258,18 @@ MAX_REASONABLE_EXPENSE_AMOUNT = 50000
 # ---------------------------------------------------------------------------
 
 
+def _resolve_existing_category(name: str):
+    """Ищет категорию среди уже существующих (регистронезависимо). Возвращает
+    каноническое название или None, если такой категории ещё нет."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    for existing in bot.get_categories():
+        if existing.lower() == name.lower():
+            return existing
+    return None
+
+
 async def _tool_record_expense(chat_id: int, who: str, args: dict) -> dict:
     amount = float(args["amount"])
     if amount <= 0 or amount > MAX_REASONABLE_EXPENSE_AMOUNT:
@@ -230,7 +282,20 @@ async def _tool_record_expense(chat_id: int, who: str, args: dict) -> dict:
             ),
         }
     description = str(args["description"]).strip()
-    category = args.get("category") or await bot.determine_category(description)
+    explicit_category = str(args.get("category") or "").strip()
+    if explicit_category:
+        category = _resolve_existing_category(explicit_category)
+        if category is None:
+            return {
+                "ok": False,
+                "error": (
+                    f"Категории «{explicit_category}» не существует. Сначала создай её "
+                    "через create_category (он сам проверит на похожие), либо используй "
+                    "одну из существующих категорий из системной инструкции."
+                ),
+            }
+    else:
+        category = await bot.determine_category(description)
     expense_id = bot.add_expense(chat_id, who, amount, description, category)
     remaining = None
     budget = bot.get_personal_budget(chat_id)
@@ -329,7 +394,16 @@ async def _tool_edit_expense(chat_id: int, who: str, args: dict) -> dict:
     if "new_description" in args and args["new_description"]:
         await bot.correct_expenses_description([target_id], str(args["new_description"]))
     if "new_category" in args and args["new_category"]:
-        bot.correct_expenses_category([target_id], str(args["new_category"]))
+        resolved_category = _resolve_existing_category(str(args["new_category"]))
+        if resolved_category is None:
+            return {
+                "ok": False,
+                "error": (
+                    f"Категории «{args['new_category']}» не существует. Сначала создай её "
+                    "через create_category, либо используй одну из существующих."
+                ),
+            }
+        bot.correct_expenses_category([target_id], resolved_category)
     updated = bot.get_expenses_by_ids([target_id])
     r = updated[0]
     return {"ok": True, "expense_id": target_id, "amount": r["amount"], "description": r["description"], "category": r["category"]}
@@ -379,6 +453,82 @@ async def _tool_get_balance(chat_id: int, who: str, args: dict) -> dict:
     return result
 
 
+CATEGORY_SIMILARITY_SCHEMA = genai_types.Schema(
+    type=genai_types.Type.OBJECT,
+    properties={
+        "similar_to": genai_types.Schema(
+            type=genai_types.Type.STRING,
+            description=(
+                "Точное название существующей категории, которая по смыслу "
+                "перекрывает новую, или пустая строка, если такой нет"
+            ),
+        ),
+        "reason": genai_types.Schema(type=genai_types.Type.STRING),
+    },
+    required=["similar_to", "reason"],
+)
+
+CATEGORY_SIMILARITY_FORMAT_HINT = '{"similar_to": "строка или пусто", "reason": "строка"}'
+
+
+async def _find_similar_category(new_name: str, existing: list):
+    """Семантическая (не текстовая) проверка — "Автомобиль" и "Транспорт"
+    текстово совсем разные, но по смыслу пересекаются. Текстовый difflib
+    такое не поймает, поэтому спрашиваем ИИ."""
+    if not existing:
+        return None, None
+    instruction = (
+        f"Пользователь хочет создать новую категорию трат с названием «{new_name}». "
+        f"Вот список уже существующих категорий: {', '.join(existing)}. Есть ли среди "
+        "них категория, которая по смыслу покрывает примерно то же самое (например "
+        "«Автомобиль» и «Транспорт», или «Питомцы» и «Собака»)? Если да — верни её "
+        "точное название из списка в similar_to. Если новая категория по смыслу "
+        "действительно отличается от всех существующих — верни пустую строку."
+    )
+    data = await bot.ask_llm_json(
+        instruction, new_name, CATEGORY_SIMILARITY_SCHEMA, CATEGORY_SIMILARITY_FORMAT_HINT
+    )
+    if not data:
+        return None, None
+    similar = (data.get("similar_to") or "").strip()
+    if similar:
+        for existing_name in existing:
+            if existing_name.lower() == similar.lower():
+                return existing_name, data.get("reason")
+    return None, None
+
+
+async def _tool_create_category(chat_id: int, who: str, args: dict) -> dict:
+    name = str(args.get("name") or "").strip()
+    if not name:
+        return {"ok": False, "error": "Название категории не передано."}
+    existing = bot.get_categories()
+    exact = _resolve_existing_category(name)
+    if exact:
+        return {"ok": False, "error": f"Категория «{exact}» уже существует, используй её."}
+
+    confirm = bool(args.get("confirm"))
+    if not confirm:
+        similar, reason = await _find_similar_category(name, existing)
+        if similar:
+            return {
+                "ok": False,
+                "needs_confirmation": True,
+                "similar_to": similar,
+                "reason": reason,
+                "message": (
+                    f"Категория «{similar}» уже покрывает примерно то же самое, что "
+                    f"предложенная «{name}» ({reason}). Спроси у пользователя, точно ли "
+                    f"создавать отдельную новую категорию «{name}», или лучше использовать "
+                    f"существующую «{similar}». Если пользователь подтвердит создание — "
+                    "вызови create_category снова с confirm=true."
+                ),
+            }
+
+    category_id = bot.get_or_create_category_id(name)
+    return {"ok": True, "created": name, "category_id": category_id}
+
+
 TOOL_IMPL = {
     "record_expense": _tool_record_expense,
     "list_recent_expenses": _tool_list_recent_expenses,
@@ -388,25 +538,35 @@ TOOL_IMPL = {
     "mark_shopping_items_done": _tool_mark_shopping_done,
     "get_shopping_list": _tool_get_shopping_list,
     "get_balance": _tool_get_balance,
+    "create_category": _tool_create_category,
 }
 
 
-AGENT_SYSTEM_INSTRUCTION = (
-    "Ты — помощник семейного бюджетного бота в Telegram. Твоя задача — помогать "
-    "вести учёт трат, список покупок и личный бюджет через вызов инструментов (tools). "
-    "Никогда не придумывай суммы или названия товаров — используй только то, что "
-    "явно сказал пользователь. Если сообщение не связано с тратами, покупками или "
-    "бюджетом — ответь обычным текстом без вызова инструментов. "
-    "Если неясно, что именно пользователь хочет сделать — переспроси текстом, "
-    "не вызывая инструменты наугад. "
-    "В edit_expense и delete_expense ВСЕГДА передавай target_description, если "
-    "пользователь хоть как-то назвал, какую трату правит или удаляет (даже одним "
-    "словом) — без этого может исправиться не та трата, которая была добавлена позже. "
-    "Пропускай target_description только если пользователь буквально имеет в виду "
-    "'последнее', не называя товар/услугу. "
-    "После вызова инструмента кратко и по-человечески сообщи результат пользователю "
-    "на русском языке."
-)
+def _build_agent_system_instruction() -> str:
+    categories = ", ".join(bot.get_categories())
+    return (
+        "Ты — помощник семейного бюджетного бота в Telegram. Твоя задача — помогать "
+        "вести учёт трат, список покупок и личный бюджет через вызов инструментов (tools). "
+        "Никогда не придумывай суммы или названия товаров — используй только то, что "
+        "явно сказал пользователь. Если сообщение не связано с тратами, покупками или "
+        "бюджетом — ответь обычным текстом без вызова инструментов. "
+        "Если неясно, что именно пользователь хочет сделать — переспроси текстом, "
+        "не вызывая инструменты наугад. "
+        "В edit_expense и delete_expense ВСЕГДА передавай target_description, если "
+        "пользователь хоть как-то назвал, какую трату правит или удаляет (даже одним "
+        "словом) — без этого может исправиться не та трата, которая была добавлена позже. "
+        "Пропускай target_description только если пользователь буквально имеет в виду "
+        "'последнее', не называя товар/услугу. "
+        f"Текущие категории трат: {categories}. В record_expense/edit_expense указывай "
+        "категорию только из этого списка, если пользователь явно её назвал. Если "
+        "пользователь просит категорию, которой нет в списке — не придумывай и не "
+        "подставляй близкую по смыслу молча: вызови create_category с предложенным "
+        "названием. Если create_category вернёт needs_confirmation — спроси "
+        "пользователя, как в message, и действуй по его ответу (confirm=true для "
+        "создания отдельной категории, или просто используй предложенную существующую)."
+        "После вызова инструмента кратко и по-человечески сообщи результат пользователю "
+        "на русском языке."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +608,7 @@ async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rou
             model=bot.GEMINI_MODEL,
             contents=contents,
             config=genai_types.GenerateContentConfig(
-                system_instruction=AGENT_SYSTEM_INSTRUCTION,
+                system_instruction=_build_agent_system_instruction(),
                 tools=[ALL_TOOLS],
             ),
         )
