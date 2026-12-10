@@ -3040,11 +3040,22 @@ async def try_handle_with_agent(update: Update, chat_id: int, who: str, text: st
     занимается (иначе старая логика задвоила бы запись траты)."""
     if not AGENT_MODE_ENABLED or chat_id not in AGENT_MODE_CHAT_IDS:
         return False
+    import shutil
+
     import agent_core
 
     agent_core.init_agent_db()
-    reply = await agent_core.agent_turn(chat_id, who, text)
-    await update.message.reply_text(reply, reply_markup=MAIN_MENU_KEYBOARD)
+    reply, image_paths = await agent_core.agent_turn(chat_id, who, text)
+    for path in image_paths:
+        try:
+            with open(path, "rb") as f:
+                await update.message.reply_photo(photo=f)
+        except Exception:
+            logger.exception("Не удалось отправить картинку таблицы %s", path)
+    if image_paths:
+        shutil.rmtree(os.path.dirname(image_paths[0]), ignore_errors=True)
+    if reply:
+        await update.message.reply_text(reply, reply_markup=MAIN_MENU_KEYBOARD)
     return True
 
 

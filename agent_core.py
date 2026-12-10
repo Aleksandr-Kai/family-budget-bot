@@ -10,8 +10,11 @@ feature-флагом, только после того, как это будет
 import asyncio
 import json
 import logging
+import os
+import tempfile
 from datetime import datetime
 
+from PIL import Image, ImageDraw, ImageFont
 from google.genai import types as genai_types
 
 import bot
@@ -307,6 +310,45 @@ TOOL_CREATE_CATEGORY = genai_types.FunctionDeclaration(
     ),
 )
 
+TOOL_RENDER_TABLE_AS_IMAGE = genai_types.FunctionDeclaration(
+    name="render_table_as_image",
+    description=(
+        "Отрисовать таблицу (заголовки + строки) в виде одной или нескольких "
+        "картинок фиксированного размера. Используй ТОЛЬКО когда пользователь явно "
+        "попросил показать информацию таблицей/в виде таблицы — в остальных случаях "
+        "отвечай обычным текстом. Не придумывай данные: headers и rows должны быть "
+        "построены из того, что уже получено другими инструментами в этом диалоге "
+        "(список трат, история бюджета, список покупок и т.п.), а не из памяти — если "
+        "нужных данных ещё нет, сначала вызови соответствующий инструмент (например "
+        "list_recent_expenses или get_budget_history), и только потом render_table_as_image. "
+        "Длинные таблицы автоматически разбиваются на несколько картинок и будут "
+        "отправлены пользователю сами после вызова — тебе нужно только коротко "
+        "подтвердить текстом, не пересказывая содержимое таблицы."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "title": genai_types.Schema(
+                type=genai_types.Type.STRING, description="Заголовок таблицы (опционально)"
+            ),
+            "headers": genai_types.Schema(
+                type=genai_types.Type.ARRAY,
+                items=genai_types.Schema(type=genai_types.Type.STRING),
+                description="Названия столбцов",
+            ),
+            "rows": genai_types.Schema(
+                type=genai_types.Type.ARRAY,
+                items=genai_types.Schema(
+                    type=genai_types.Type.ARRAY,
+                    items=genai_types.Schema(type=genai_types.Type.STRING),
+                ),
+                description="Строки таблицы: каждая строка — массив значений в том же порядке, что headers",
+            ),
+        },
+        required=["headers", "rows"],
+    ),
+)
+
 ALL_TOOLS = genai_types.Tool(
     function_declarations=[
         TOOL_RECORD_EXPENSE,
@@ -322,6 +364,7 @@ ALL_TOOLS = genai_types.Tool(
         TOOL_CREATE_CATEGORY,
         TOOL_SET_PERSONAL_BUDGET,
         TOOL_TRANSFER_PERSONAL_BUDGET,
+        TOOL_RENDER_TABLE_AS_IMAGE,
     ]
 )
 
@@ -704,6 +747,184 @@ async def _tool_create_category(chat_id: int, who: str, args: dict) -> dict:
     return {"ok": True, "created": name, "category_id": category_id}
 
 
+# ---------------------------------------------------------------------------
+# Рендер таблиц в картинку: безопасное фиксированное разрешение не зависит
+# от размера экрана пользователя и его настроек шрифта (в отличие от
+# "таблиц" на пробелах/моноширинном тексте, которые разваливаются в Telegram
+# на мобильных экранах и крупных шрифтах). Длинные таблицы режутся на
+# несколько картинок, чтобы строки не становились мельче.
+# ---------------------------------------------------------------------------
+
+_TABLE_FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+_TABLE_FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+TABLE_IMAGE_WIDTH = 1080
+TABLE_IMAGE_MAX_HEIGHT = 1600
+TABLE_PADDING = 24
+TABLE_TITLE_FONT_SIZE = 32
+TABLE_HEADER_FONT_SIZE = 30
+TABLE_BODY_FONT_SIZE = 26
+TABLE_TITLE_HEIGHT = 50
+TABLE_HEADER_HEIGHT = 58
+TABLE_ROW_HEIGHT = 52
+TABLE_COL_MIN_WIDTH = 90
+MAX_TABLE_ROWS = 300
+
+_TABLE_COLOR_BG = (255, 255, 255)
+_TABLE_COLOR_HEADER_BG = (45, 62, 80)
+_TABLE_COLOR_HEADER_TEXT = (255, 255, 255)
+_TABLE_COLOR_ROW_ALT = (240, 243, 246)
+_TABLE_COLOR_TEXT = (30, 30, 30)
+_TABLE_COLOR_TITLE = (20, 20, 20)
+_TABLE_COLOR_BORDER = (210, 214, 218)
+
+
+def _load_table_fonts():
+    try:
+        return (
+            ImageFont.truetype(_TABLE_FONT_BOLD, TABLE_HEADER_FONT_SIZE),
+            ImageFont.truetype(_TABLE_FONT_REGULAR, TABLE_BODY_FONT_SIZE),
+            ImageFont.truetype(_TABLE_FONT_BOLD, TABLE_TITLE_FONT_SIZE),
+        )
+    except OSError:
+        d = ImageFont.load_default()
+        return d, d, d
+
+
+def _truncate_to_width(draw, text, font, max_width):
+    text = str(text)
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + "…", font=font) <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[:lo] + "…") if lo > 0 else "…"
+
+
+def _render_table_images(title: str | None, headers: list, rows: list) -> list:
+    header_font, body_font, title_font = _load_table_fonts()
+    headers = [str(h) for h in headers]
+    rows = [[str(c) for c in row] for row in rows]
+    n_cols = len(headers)
+
+    measure_img = Image.new("RGB", (10, 10))
+    measure_draw = ImageDraw.Draw(measure_img)
+
+    available_width = TABLE_IMAGE_WIDTH - 2 * TABLE_PADDING
+    # Минимальная ширина колонки гарантирует, что заголовок всегда виден целиком —
+    # обрезается (truncate) только содержимое ячеек, а не название столбца.
+    header_min = [
+        max(measure_draw.textlength(h, font=header_font) + 32, TABLE_COL_MIN_WIDTH) for h in headers
+    ]
+    desired = []
+    for i in range(n_cols):
+        texts = [row[i] if i < len(row) else "" for row in rows]
+        width = max((measure_draw.textlength(t, font=body_font) for t in texts), default=0)
+        desired.append(max(width + 24, header_min[i]))
+
+    if sum(header_min) >= available_width:
+        # Колонок слишком много даже для одних заголовков — распределяем
+        # поровну, заголовки в этом крайнем случае тоже будут обрезаны.
+        scale = available_width / sum(header_min)
+        col_widths = [w * scale for w in header_min]
+    else:
+        remaining = available_width - sum(header_min)
+        extra_need = [max(desired[i] - header_min[i], 0) for i in range(n_cols)]
+        total_extra_need = sum(extra_need)
+        if total_extra_need <= 0:
+            col_widths = [w + remaining / n_cols for w in header_min]
+        else:
+            col_widths = [
+                header_min[i] + remaining * (extra_need[i] / total_extra_need) for i in range(n_cols)
+            ]
+    col_widths = [int(w) for w in col_widths]
+
+    title_height = TABLE_TITLE_HEIGHT if title else 0
+    rows_per_chunk = max(
+        5,
+        (TABLE_IMAGE_MAX_HEIGHT - title_height - TABLE_HEADER_HEIGHT - 2 * TABLE_PADDING) // TABLE_ROW_HEIGHT,
+    )
+    chunks = [rows[i : i + rows_per_chunk] for i in range(0, len(rows), rows_per_chunk)] or [[]]
+    total_chunks = len(chunks)
+
+    out_dir = tempfile.mkdtemp(prefix="table_render_")
+    paths = []
+    for chunk_idx, chunk_rows in enumerate(chunks):
+        img_height = (
+            title_height + TABLE_HEADER_HEIGHT + len(chunk_rows) * TABLE_ROW_HEIGHT + 2 * TABLE_PADDING
+        )
+        img = Image.new("RGB", (TABLE_IMAGE_WIDTH, img_height), _TABLE_COLOR_BG)
+        draw = ImageDraw.Draw(img)
+
+        y = TABLE_PADDING
+        if title:
+            chunk_title = title if total_chunks == 1 else f"{title} ({chunk_idx + 1}/{total_chunks})"
+            draw.text((TABLE_PADDING, y), chunk_title, font=title_font, fill=_TABLE_COLOR_TITLE)
+            y += title_height
+
+        draw.rectangle([0, y, TABLE_IMAGE_WIDTH, y + TABLE_HEADER_HEIGHT], fill=_TABLE_COLOR_HEADER_BG)
+        x = TABLE_PADDING
+        for i, h in enumerate(headers):
+            text = _truncate_to_width(draw, h, header_font, col_widths[i] - 16)
+            draw.text(
+                (x + 8, y + (TABLE_HEADER_HEIGHT - TABLE_HEADER_FONT_SIZE) / 2),
+                text,
+                font=header_font,
+                fill=_TABLE_COLOR_HEADER_TEXT,
+            )
+            x += col_widths[i]
+        y += TABLE_HEADER_HEIGHT
+
+        for row_idx, row in enumerate(chunk_rows):
+            if row_idx % 2 == 1:
+                draw.rectangle([0, y, TABLE_IMAGE_WIDTH, y + TABLE_ROW_HEIGHT], fill=_TABLE_COLOR_ROW_ALT)
+            x = TABLE_PADDING
+            for i in range(n_cols):
+                cell = row[i] if i < len(row) else ""
+                text = _truncate_to_width(draw, cell, body_font, col_widths[i] - 16)
+                draw.text(
+                    (x + 8, y + (TABLE_ROW_HEIGHT - TABLE_BODY_FONT_SIZE) / 2),
+                    text,
+                    font=body_font,
+                    fill=_TABLE_COLOR_TEXT,
+                )
+                x += col_widths[i]
+            y += TABLE_ROW_HEIGHT
+            draw.line([(0, y), (TABLE_IMAGE_WIDTH, y)], fill=_TABLE_COLOR_BORDER, width=1)
+
+        path = os.path.join(out_dir, f"table_{chunk_idx + 1}.png")
+        img.save(path, "PNG")
+        paths.append(path)
+
+    return paths
+
+
+async def _tool_render_table_as_image(chat_id: int, who: str, args: dict) -> dict:
+    headers = args.get("headers") or []
+    rows = args.get("rows") or []
+    if not headers:
+        return {"ok": False, "error": "Не переданы заголовки таблицы (headers)."}
+    truncated = False
+    if len(rows) > MAX_TABLE_ROWS:
+        rows = rows[:MAX_TABLE_ROWS]
+        truncated = True
+    title = args.get("title")
+    try:
+        paths = _render_table_images(title, headers, rows)
+    except Exception as e:
+        logger.exception("Table image render failed")
+        return {"ok": False, "error": f"Не удалось отрисовать таблицу: {e}"}
+    result = {"ok": True, "image_paths": paths, "image_count": len(paths), "row_count": len(rows)}
+    if truncated:
+        result["truncated"] = True
+        result["message"] = f"Показаны только первые {MAX_TABLE_ROWS} строк."
+    return result
+
+
 TOOL_IMPL = {
     "record_expense": _tool_record_expense,
     "list_recent_expenses": _tool_list_recent_expenses,
@@ -718,6 +939,7 @@ TOOL_IMPL = {
     "create_category": _tool_create_category,
     "set_personal_budget": _tool_set_personal_budget,
     "transfer_personal_budget": _tool_transfer_personal_budget,
+    "render_table_as_image": _tool_render_table_as_image,
 }
 
 
@@ -754,7 +976,12 @@ def _build_agent_system_instruction() -> str:
         "Отвечай только обычным текстом, без markdown-разметки: не используй звёздочки "
         "(*, **), подчёркивания (_), решётки (#) или обратные кавычки (`) для выделения "
         "или заголовков. Если нужен список — используй простые строки с дефисом или "
-        "цифрой, без форматирования."
+        "цифрой, без форматирования. "
+        "Если пользователь явно просит показать информацию таблицей/в виде таблицы — "
+        "сначала получи нужные данные другими инструментами (если их ещё нет в этом "
+        "диалоге), затем вызови render_table_as_image с этими данными. Картинки с "
+        "таблицей уйдут пользователю отдельно — в текстовом ответе не пересказывай "
+        "содержимое таблицы, только коротко подтверди, что показал её."
     )
 
 
@@ -776,10 +1003,12 @@ def _strip_markdown_formatting(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def agent_turn(chat_id: int, who: str, user_text: str, max_tool_rounds: int = 4) -> str:
+async def agent_turn(chat_id: int, who: str, user_text: str, max_tool_rounds: int = 4) -> tuple:
     """Один ход диалога с агентом: от сообщения пользователя до финального текста.
 
-    Всегда возвращает текст, никогда не бросает исключение — вызывающий код
+    Возвращает (text, image_paths) — image_paths это пути к PNG-файлам таблиц
+    (см. render_table_as_image), которые вызывающий код должен отправить как
+    фото и затем удалить. Никогда не бросает исключение — вызывающий код
     (bot.py) передаёт сообщение сюда безвозвратно: если тут что-то пошло не
     так, повторная обработка тем же сообщением старой логикой привела бы к
     задвоению записи, поэтому ошибки гасятся здесь и превращаются в обычный
@@ -789,12 +1018,12 @@ async def agent_turn(chat_id: int, who: str, user_text: str, max_tool_rounds: in
         return await _agent_turn_inner(chat_id, who, user_text, max_tool_rounds)
     except Exception:
         logger.exception("agent_turn failed for chat_id=%s", chat_id)
-        return "Что-то пошло не так на стороне ИИ-агента. Попробуй переформулировать или повторить чуть позже."
+        return "Что-то пошло не так на стороне ИИ-агента. Попробуй переформулировать или повторить чуть позже.", []
 
 
-async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rounds: int) -> str:
+async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rounds: int) -> tuple:
     if not bot.gemini_client:
-        return "ИИ-агент недоступен: не задан GEMINI_API_KEY."
+        return "ИИ-агент недоступен: не задан GEMINI_API_KEY.", []
 
     history = get_recent_agent_history(chat_id, limit=12)
     contents = []
@@ -805,6 +1034,7 @@ async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rou
     save_agent_message(chat_id, "user", user_text)
 
     final_text = None
+    pending_images = []
     for _ in range(max_tool_rounds):
         response = await bot.generate_content_with_retry(
             model=bot.GEMINI_MODEL,
@@ -835,6 +1065,9 @@ async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rou
                 except Exception as e:
                     logger.exception("Agent tool %s failed", fc.name)
                     result = {"ok": False, "error": str(e)}
+            image_paths = result.pop("image_paths", None)
+            if image_paths:
+                pending_images.extend(image_paths)
             response_parts.append(
                 genai_types.Part(
                     function_response=genai_types.FunctionResponse(name=fc.name, response=result)
@@ -848,7 +1081,7 @@ async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rou
     final_text = _strip_markdown_formatting(final_text)
 
     save_agent_message(chat_id, "model", final_text)
-    return final_text
+    return final_text, pending_images
 
 
 # ---------------------------------------------------------------------------
@@ -868,8 +1101,8 @@ if __name__ == "__main__":
             "покажи список покупок",
         ]:
             print(">>>", msg)
-            reply = await agent_turn(test_chat_id, test_who, msg)
-            print("<<<", reply)
+            reply, image_paths = await agent_turn(test_chat_id, test_who, msg)
+            print("<<<", reply, image_paths)
             print()
 
     asyncio.run(_manual_test())
