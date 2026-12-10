@@ -61,11 +61,14 @@ DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 # как запасной — автоматически, без дополнительной настройки.
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 
-# Экспериментальный ИИ-агент (agent_core.py, function calling вместо
-# жёстких regex-команд) — выключен по умолчанию. Включается точечно, по
-# конкретным chat_id, через .env, без изменений в коде:
+# ИИ-агент (agent_core.py, function calling вместо жёстких regex-команд) —
+# выключен по умолчанию, включается через .env:
 #   AGENT_MODE_ENABLED=1
-#   AGENT_MODE_CHAT_IDS=204353957,5247323435
+#   AGENT_MODE_CHAT_IDS=204353957,5247323435   (пусто — значит для ВСЕХ чатов)
+# Старая (regex) логика при этом никуда не девается и продолжает работать
+# самостоятельно как запасной путь: если try_handle_with_agent() вернула
+# False (агент выключен — флагом, рантайм-кнопкой или списком chat_id),
+# сообщение обрабатывается ровно как раньше.
 AGENT_MODE_ENABLED = os.getenv("AGENT_MODE_ENABLED", "0").strip() == "1"
 AGENT_MODE_CHAT_IDS = {
     int(x) for x in os.getenv("AGENT_MODE_CHAT_IDS", "").split(",") if x.strip().lstrip("-").isdigit()
@@ -955,6 +958,12 @@ def init_db():
             created_at TEXT NOT NULL
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS agent_runtime_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL
+        )"""
+    )
 
     conn.execute(
         """CREATE TABLE IF NOT EXISTS category_cache (
@@ -1464,6 +1473,31 @@ def get_budget_history(chat_id: int = None, limit: int = 20) -> list:
         ).fetchall()
     conn.close()
     return rows
+
+
+def is_agent_runtime_enabled() -> bool:
+    """Рантайм-переключатель ИИ-агента (таблица agent_runtime_state) —
+    в отличие от AGENT_MODE_ENABLED/AGENT_MODE_CHAT_IDS, не требует
+    перезапуска процесса: читается заново на каждое сообщение, поэтому
+    /agent_off действует мгновенно и откатывает всех на старую (regex)
+    логику, если с агентом что-то не так."""
+    conn = get_conn()
+    row = conn.execute("SELECT enabled FROM agent_runtime_state WHERE id = 1").fetchone()
+    conn.close()
+    if row is None:
+        return True
+    return bool(row["enabled"])
+
+
+def set_agent_runtime_enabled(enabled: bool):
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO agent_runtime_state (id, enabled) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled",
+        (1 if enabled else 0,),
+    )
+    conn.commit()
+    conn.close()
 
 
 def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
@@ -2219,6 +2253,49 @@ async def handle_access_decision(update: Update, context: ContextTypes.DEFAULT_T
         logger.exception("Не удалось уведомить пользователя о решении по заявке")
 
     await query.answer()
+
+
+async def agent_off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Аварийный откат: мгновенно выключает ИИ-агента для всех чатов и
+    возвращает всех на старую (regex) логику — без перезапуска процесса.
+    Использовать, если агент начал искажать данные."""
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
+        return
+    set_agent_runtime_enabled(False)
+    await update.message.reply_text(
+        "ИИ-агент выключен для всех чатов. Бот работает по старой логике. "
+        "Включить обратно — /agent_on."
+    )
+
+
+async def agent_on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отменяет /agent_off. Агент реально заработает только если также
+    включены AGENT_MODE_ENABLED/AGENT_MODE_CHAT_IDS в .env."""
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
+        return
+    set_agent_runtime_enabled(True)
+    if AGENT_MODE_ENABLED:
+        await update.message.reply_text("ИИ-агент снова включён.")
+    else:
+        await update.message.reply_text(
+            "Рантайм-флаг снят, но AGENT_MODE_ENABLED в .env выключен — "
+            "агент всё ещё не будет работать, пока не включить его там."
+        )
+
+
+async def agent_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
+        return
+    runtime = is_agent_runtime_enabled()
+    chat_ids = ", ".join(str(c) for c in sorted(AGENT_MODE_CHAT_IDS)) or "все чаты"
+    await update.message.reply_text(
+        "AGENT_MODE_ENABLED (.env): " + ("да" if AGENT_MODE_ENABLED else "нет") + "\n"
+        "Рантайм-флаг (/agent_off, /agent_on): " + ("включён" if runtime else "выключен") + "\n"
+        "Chat ID с доступом: " + chat_ids
+    )
 
 
 async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3033,12 +3110,21 @@ async def try_handle_expense_correction_reply(update: Update, chat_id: int, text
 
 
 async def try_handle_with_agent(update: Update, chat_id: int, who: str, text: str) -> bool:
-    """Если для этого chat_id включён экспериментальный ИИ-агент — отдаёт ему
-    сообщение целиком и возвращает True. Внутри agent_core.agent_turn любые
-    ошибки уже превращены в обычный текстовый ответ, поэтому здесь это не
-    нужно подхватывать: если вернули True, сообщением больше никто не
-    занимается (иначе старая логика задвоила бы запись траты)."""
-    if not AGENT_MODE_ENABLED or chat_id not in AGENT_MODE_CHAT_IDS:
+    """Если для этого chat_id включён ИИ-агент — отдаёт ему сообщение целиком
+    и возвращает True. Внутри agent_core.agent_turn любые ошибки уже
+    превращены в обычный текстовый ответ, поэтому здесь это не нужно
+    подхватывать: если вернули True, сообщением больше никто не занимается
+    (иначе старая логика задвоила бы запись траты).
+
+    Пустой AGENT_MODE_CHAT_IDS означает «без ограничения по chat_id» (для
+    прод-запуска на всех). is_agent_runtime_enabled() — рантайм-кнопка
+    аварийного отката на старую логику (см. /agent_off), которая действует
+    сразу, без перезапуска процесса."""
+    if not AGENT_MODE_ENABLED:
+        return False
+    if AGENT_MODE_CHAT_IDS and chat_id not in AGENT_MODE_CHAT_IDS:
+        return False
+    if not is_agent_runtime_enabled():
         return False
     import shutil
 
@@ -3348,6 +3434,9 @@ def main():
     app.add_handler(CommandHandler("shopping", shopping_list_cmd))
     app.add_handler(CommandHandler("pending", pending_requests))
     app.add_handler(CommandHandler("invite", invite_cmd))
+    app.add_handler(CommandHandler("agent_off", agent_off_cmd))
+    app.add_handler(CommandHandler("agent_on", agent_on_cmd))
+    app.add_handler(CommandHandler("agent_status", agent_status_cmd))
     app.add_handler(CommandHandler("reportbeta", experimental_report_cmd))
     app.add_handler(CommandHandler("miniapp", experimental_miniapp_cmd))
     app.add_handler(CommandHandler("join", join_cmd))
