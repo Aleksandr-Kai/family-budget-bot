@@ -2298,6 +2298,64 @@ async def agent_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+MINIAPP_SERVICES = ("money-control-webapp.service", "money-control-webapp-tunnel.service")
+
+
+async def restart_miniapp_services() -> dict:
+    """Перезапускает backend и Cloudflare-туннель Mini App. Бот работает на
+    той же машине, что и systemd user-сервисы, поэтому можно управлять ими
+    напрямую через systemctl --user, без ssh.
+
+    Лечит типичную причину «Mini App недоступен»: quick-туннель Cloudflare
+    протухает ('Unauthorized: Tunnel not found' в логе), сам процесс при
+    этом жив, поэтому systemd (Restart=on-failure) его не перезапускает —
+    нужен явный restart. tunnel_watch.sh сам подхватит новый адрес туннеля
+    в .env и перезапустит money-control-bot — здесь это делать не нужно."""
+    proc = await asyncio.create_subprocess_exec(
+        "systemctl", "--user", "restart", *MINIAPP_SERVICES,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        return {"ok": False, "error": stderr.decode(errors="replace")[:500]}
+
+    await asyncio.sleep(6)
+
+    status_proc = await asyncio.create_subprocess_exec(
+        "systemctl", "--user", "is-active", *MINIAPP_SERVICES,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await status_proc.communicate()
+    statuses = stdout.decode().split()
+    webapp_status = statuses[0] if len(statuses) > 0 else "?"
+    tunnel_status = statuses[1] if len(statuses) > 1 else "?"
+    return {
+        "ok": webapp_status == "active" and tunnel_status == "active",
+        "webapp_status": webapp_status,
+        "tunnel_status": tunnel_status,
+    }
+
+
+async def restart_miniapp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
+        return
+    await update.message.reply_text("Перезапускаю Mini App (backend + туннель)…")
+    result = await restart_miniapp_services()
+    if "error" in result:
+        await update.message.reply_text(f"Не удалось перезапустить: {result['error']}")
+        return
+    status_line = f"backend: {result['webapp_status']}, туннель: {result['tunnel_status']}"
+    if result["ok"]:
+        await update.message.reply_text(
+            f"Готово, {status_line}. Если адрес туннеля сменился — он уже обновлён "
+            "автоматически (tunnel_watch.sh сам правит .env и перезапускает бота)."
+        )
+    else:
+        await update.message.reply_text(f"Перезапустил, но статус подозрительный: {status_line}.")
+
+
 async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Админская команда — присылает ссылку-приглашение в семью. Перешедший
     по ней сразу получает доступ (без ручного одобрения на каждого).
@@ -3437,6 +3495,7 @@ def main():
     app.add_handler(CommandHandler("agent_off", agent_off_cmd))
     app.add_handler(CommandHandler("agent_on", agent_on_cmd))
     app.add_handler(CommandHandler("agent_status", agent_status_cmd))
+    app.add_handler(CommandHandler("restart_miniapp", restart_miniapp_cmd))
     app.add_handler(CommandHandler("reportbeta", experimental_report_cmd))
     app.add_handler(CommandHandler("miniapp", experimental_miniapp_cmd))
     app.add_handler(CommandHandler("join", join_cmd))

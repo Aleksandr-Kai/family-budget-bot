@@ -349,6 +349,18 @@ TOOL_RENDER_TABLE_AS_IMAGE = genai_types.FunctionDeclaration(
     ),
 )
 
+TOOL_RESTART_MINIAPP = genai_types.FunctionDeclaration(
+    name="restart_miniapp",
+    description=(
+        "Перезапустить backend и Cloudflare-туннель Telegram Mini App — "
+        "используй, когда пользователь жалуется, что Mini App (веб-отчёт/приложение "
+        "в Telegram) не открывается или недоступен. Доступно ТОЛЬКО администратору — "
+        "если вызовет кто-то другой, инструмент вернёт ошибку, которую нужно "
+        "просто передать пользователю как есть."
+    ),
+    parameters=genai_types.Schema(type=genai_types.Type.OBJECT, properties={}),
+)
+
 ALL_TOOLS = genai_types.Tool(
     function_declarations=[
         TOOL_RECORD_EXPENSE,
@@ -365,6 +377,7 @@ ALL_TOOLS = genai_types.Tool(
         TOOL_SET_PERSONAL_BUDGET,
         TOOL_TRANSFER_PERSONAL_BUDGET,
         TOOL_RENDER_TABLE_AS_IMAGE,
+        TOOL_RESTART_MINIAPP,
     ]
 )
 
@@ -925,6 +938,12 @@ async def _tool_render_table_as_image(chat_id: int, who: str, args: dict) -> dic
     return result
 
 
+async def _tool_restart_miniapp(chat_id: int, who: str, args: dict) -> dict:
+    if not bot.is_admin(chat_id):
+        return {"ok": False, "error": "Перезапуск Mini App доступен только администратору."}
+    return await bot.restart_miniapp_services()
+
+
 TOOL_IMPL = {
     "record_expense": _tool_record_expense,
     "list_recent_expenses": _tool_list_recent_expenses,
@@ -940,6 +959,7 @@ TOOL_IMPL = {
     "set_personal_budget": _tool_set_personal_budget,
     "transfer_personal_budget": _tool_transfer_personal_budget,
     "render_table_as_image": _tool_render_table_as_image,
+    "restart_miniapp": _tool_restart_miniapp,
 }
 
 
