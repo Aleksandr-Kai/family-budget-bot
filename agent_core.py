@@ -103,14 +103,23 @@ TOOL_LIST_RECENT_EXPENSES = genai_types.FunctionDeclaration(
 )
 
 TOOL_EDIT_EXPENSE = genai_types.FunctionDeclaration(
-    name="edit_last_expense",
+    name="edit_expense",
     description=(
-        "Исправить последнюю добавленную трату пользователя: сумму, название или категорию. "
-        "Передавай только то поле, которое нужно поменять."
+        "Исправить одну трату пользователя: сумму, название или категорию. "
+        "Передавай только то поле, которое нужно поменять. ВАЖНО: если пользователь "
+        "назвал словами, какую трату правит (например «исправь госпошлину» или "
+        "«поправь сумму за хлеб»), обязательно передай это название в target_description "
+        "— иначе может по ошибке исправиться более поздняя трата, а не та, что названа. "
+        "target_description не передавай только если пользователь явно имеет в виду "
+        "самую последнюю добавленную трату, не называя её."
     ),
     parameters=genai_types.Schema(
         type=genai_types.Type.OBJECT,
         properties={
+            "target_description": genai_types.Schema(
+                type=genai_types.Type.STRING,
+                description="Название/описание той траты, которую правим, если пользователь его назвал",
+            ),
             "new_amount": genai_types.Schema(type=genai_types.Type.NUMBER),
             "new_description": genai_types.Schema(type=genai_types.Type.STRING),
             "new_category": genai_types.Schema(type=genai_types.Type.STRING, enum=bot.CATEGORIES),
@@ -119,9 +128,21 @@ TOOL_EDIT_EXPENSE = genai_types.FunctionDeclaration(
 )
 
 TOOL_DELETE_LAST_EXPENSE = genai_types.FunctionDeclaration(
-    name="delete_last_expense",
-    description="Удалить последнюю добавленную трату пользователя.",
-    parameters=genai_types.Schema(type=genai_types.Type.OBJECT, properties={}),
+    name="delete_expense",
+    description=(
+        "Удалить одну трату пользователя. ВАЖНО: если пользователь назвал, какую "
+        "трату удалить, передай её название в target_description — иначе может "
+        "удалиться не та (более поздняя) трата."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "target_description": genai_types.Schema(
+                type=genai_types.Type.STRING,
+                description="Название/описание той траты, которую удаляем, если пользователь его назвал",
+            ),
+        },
+    ),
 )
 
 TOOL_ADD_SHOPPING_ITEMS = genai_types.FunctionDeclaration(
@@ -236,6 +257,43 @@ def _get_last_expense_id(chat_id: int):
     return row["id"] if row else None
 
 
+def _find_target_expense_id(chat_id: int, target_description: str):
+    """Ищет трату по названию среди последних записей чата (сначала точное
+    вхождение подстроки, затем нечёткое совпадение через difflib). Если
+    target_description не передан — откатывается на последнюю добавленную
+    трату (старое поведение, годится только когда пользователь явно не
+    называл, какую трату имеет в виду)."""
+    target_description = (target_description or "").strip()
+    if not target_description:
+        return _get_last_expense_id(chat_id)
+
+    conn = bot.get_conn()
+    rows = conn.execute(
+        "SELECT id, description FROM expenses WHERE chat_id = ? ORDER BY id DESC LIMIT 30",
+        (chat_id,),
+    ).fetchall()
+    conn.close()
+    if not rows:
+        return None
+
+    target_lower = target_description.lower()
+    for r in rows:
+        desc_lower = r["description"].strip().lower()
+        if target_lower in desc_lower or desc_lower in target_lower:
+            return r["id"]
+
+    import difflib
+
+    descriptions = [r["description"] for r in rows]
+    matches = difflib.get_close_matches(target_description, descriptions, n=1, cutoff=0.6)
+    if matches:
+        for r in rows:
+            if r["description"] == matches[0]:
+                return r["id"]
+
+    return None
+
+
 async def _tool_list_recent_expenses(chat_id: int, who: str, args: dict) -> dict:
     days = int(args.get("days") or 1)
     from datetime import timedelta
@@ -256,29 +314,39 @@ async def _tool_list_recent_expenses(chat_id: int, who: str, args: dict) -> dict
     return {"ok": True, "expenses": items}
 
 
-async def _tool_edit_last_expense(chat_id: int, who: str, args: dict) -> dict:
-    last_id = _get_last_expense_id(chat_id)
-    if last_id is None:
-        return {"ok": False, "error": "Нет трат для исправления."}
+async def _tool_edit_expense(chat_id: int, who: str, args: dict) -> dict:
+    target_id = _find_target_expense_id(chat_id, args.get("target_description"))
+    if target_id is None:
+        hint = args.get("target_description")
+        return {
+            "ok": False,
+            "error": (
+                f"Не нашёл трату «{hint}» для исправления." if hint else "Нет трат для исправления."
+            ),
+        }
     if "new_amount" in args and args["new_amount"] is not None:
-        bot.correct_expenses_amount([last_id], float(args["new_amount"]))
+        bot.correct_expenses_amount([target_id], float(args["new_amount"]))
     if "new_description" in args and args["new_description"]:
-        await bot.correct_expenses_description([last_id], str(args["new_description"]))
+        await bot.correct_expenses_description([target_id], str(args["new_description"]))
     if "new_category" in args and args["new_category"]:
-        bot.correct_expenses_category([last_id], str(args["new_category"]))
-    updated = bot.get_expenses_by_ids([last_id])
+        bot.correct_expenses_category([target_id], str(args["new_category"]))
+    updated = bot.get_expenses_by_ids([target_id])
     r = updated[0]
-    return {"ok": True, "expense_id": last_id, "amount": r["amount"], "description": r["description"], "category": r["category"]}
+    return {"ok": True, "expense_id": target_id, "amount": r["amount"], "description": r["description"], "category": r["category"]}
 
 
-async def _tool_delete_last_expense(chat_id: int, who: str, args: dict) -> dict:
-    rows = bot.get_expenses(since=bot.current_period_start())
-    mine = [r for r in rows if r["chat_id"] == chat_id] if rows else []
-    if not mine:
-        return {"ok": False, "error": "Нет трат для удаления в этом периоде."}
-    last_id = mine[-1]["id"]
-    bot.delete_expenses_by_ids([last_id])
-    return {"ok": True, "deleted_expense_id": last_id}
+async def _tool_delete_expense(chat_id: int, who: str, args: dict) -> dict:
+    target_id = _find_target_expense_id(chat_id, args.get("target_description"))
+    if target_id is None:
+        hint = args.get("target_description")
+        return {
+            "ok": False,
+            "error": (
+                f"Не нашёл трату «{hint}» для удаления." if hint else "Нет трат для удаления."
+            ),
+        }
+    bot.delete_expenses_by_ids([target_id])
+    return {"ok": True, "deleted_expense_id": target_id}
 
 
 async def _tool_add_shopping_items(chat_id: int, who: str, args: dict) -> dict:
@@ -314,8 +382,8 @@ async def _tool_get_balance(chat_id: int, who: str, args: dict) -> dict:
 TOOL_IMPL = {
     "record_expense": _tool_record_expense,
     "list_recent_expenses": _tool_list_recent_expenses,
-    "edit_last_expense": _tool_edit_last_expense,
-    "delete_last_expense": _tool_delete_last_expense,
+    "edit_expense": _tool_edit_expense,
+    "delete_expense": _tool_delete_expense,
     "add_shopping_items": _tool_add_shopping_items,
     "mark_shopping_items_done": _tool_mark_shopping_done,
     "get_shopping_list": _tool_get_shopping_list,
@@ -331,6 +399,11 @@ AGENT_SYSTEM_INSTRUCTION = (
     "бюджетом — ответь обычным текстом без вызова инструментов. "
     "Если неясно, что именно пользователь хочет сделать — переспроси текстом, "
     "не вызывая инструменты наугад. "
+    "В edit_expense и delete_expense ВСЕГДА передавай target_description, если "
+    "пользователь хоть как-то назвал, какую трату правит или удаляет (даже одним "
+    "словом) — без этого может исправиться не та трата, которая была добавлена позже. "
+    "Пропускай target_description только если пользователь буквально имеет в виду "
+    "'последнее', не называя товар/услугу. "
     "После вызова инструмента кратко и по-человечески сообщи результат пользователю "
     "на русском языке."
 )
