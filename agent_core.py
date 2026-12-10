@@ -188,6 +188,21 @@ TOOL_MARK_SHOPPING_DONE = genai_types.FunctionDeclaration(
     ),
 )
 
+TOOL_DELETE_SHOPPING_ITEMS = genai_types.FunctionDeclaration(
+    name="delete_shopping_items",
+    description="Удалить (не отмечая купленным, а полностью убрать) один или несколько пунктов из списка покупок.",
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "items": genai_types.Schema(
+                type=genai_types.Type.ARRAY,
+                items=genai_types.Schema(type=genai_types.Type.STRING),
+            ),
+        },
+        required=["items"],
+    ),
+)
+
 TOOL_GET_SHOPPING_LIST = genai_types.FunctionDeclaration(
     name="get_shopping_list",
     description="Показать текущий список покупок.",
@@ -198,6 +213,54 @@ TOOL_GET_BALANCE = genai_types.FunctionDeclaration(
     name="get_balance",
     description="Показать личный бюджет пользователя и остаток общего семейного бюджета.",
     parameters=genai_types.Schema(type=genai_types.Type.OBJECT, properties={}),
+)
+
+TOOL_SET_PERSONAL_BUDGET = genai_types.FunctionDeclaration(
+    name="set_personal_budget",
+    description=(
+        "Задать или изменить личный бюджет пользователя на текущий отчётный период. "
+        "amount_text — как сказал пользователь: точное число ('5000') — задаёт новую "
+        "сумму, либо со знаком ('+500', '-200') — изменяет текущий бюджет на эту "
+        "величину. Изменение со знаком сработает только если бюджет уже задан в этом "
+        "отчётном периоде — если нет, инструмент вернёт ошибку с объяснением, что надо "
+        "передать точную сумму."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "amount_text": genai_types.Schema(
+                type=genai_types.Type.STRING,
+                description="Сумма как есть в сообщении пользователя, например '5000' или '+500'",
+            ),
+        },
+        required=["amount_text"],
+    ),
+)
+
+TOOL_TRANSFER_PERSONAL_BUDGET = genai_types.FunctionDeclaration(
+    name="transfer_personal_budget",
+    description=(
+        "Перевести часть личного бюджета пользователя другому члену семьи — это "
+        "реальное перемещение денег между людьми, поэтому инструмент ТРЕБУЕТ "
+        "подтверждения: первый вызов (без confirm) ничего не переводит, только "
+        "возвращает needs_confirmation=true и готовый текст вопроса. Перескажи его "
+        "пользователю и вызови инструмент снова с confirm=true только после явного "
+        "согласия пользователя в ответном сообщении."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "to_name": genai_types.Schema(
+                type=genai_types.Type.STRING, description="Имя члена семьи, которому переводим"
+            ),
+            "amount": genai_types.Schema(type=genai_types.Type.NUMBER),
+            "confirm": genai_types.Schema(
+                type=genai_types.Type.BOOLEAN,
+                description="true только после явного подтверждения пользователем",
+            ),
+        },
+        required=["to_name", "amount"],
+    ),
 )
 
 TOOL_CREATE_CATEGORY = genai_types.FunctionDeclaration(
@@ -235,9 +298,12 @@ ALL_TOOLS = genai_types.Tool(
         TOOL_DELETE_LAST_EXPENSE,
         TOOL_ADD_SHOPPING_ITEMS,
         TOOL_MARK_SHOPPING_DONE,
+        TOOL_DELETE_SHOPPING_ITEMS,
         TOOL_GET_SHOPPING_LIST,
         TOOL_GET_BALANCE,
         TOOL_CREATE_CATEGORY,
+        TOOL_SET_PERSONAL_BUDGET,
+        TOOL_TRANSFER_PERSONAL_BUDGET,
     ]
 )
 
@@ -453,6 +519,81 @@ async def _tool_get_balance(chat_id: int, who: str, args: dict) -> dict:
     return result
 
 
+async def _tool_delete_shopping_items(chat_id: int, who: str, args: dict) -> dict:
+    names = [str(i).strip() for i in args["items"] if str(i).strip()]
+    deleted = []
+    for name in names:
+        deleted.extend(await bot.delete_matching_shopping_items(name))
+    return {"ok": True, "deleted": deleted}
+
+
+async def _tool_set_personal_budget(chat_id: int, who: str, args: dict) -> dict:
+    amount_text = str(args.get("amount_text") or "").strip()
+    amount, error = bot.resolve_budget_amount(chat_id, amount_text)
+    if amount is None:
+        return {
+            "ok": False,
+            "error": error or f"Не удалось распознать сумму «{amount_text}» как бюджет.",
+        }
+    bot.set_personal_budget(chat_id, amount, who)
+    return {"ok": True, "personal_budget": amount}
+
+
+def _find_household_chat_id_by_name(name: str):
+    """Ищет chat_id среди уже заданных личных бюджетов по display_name
+    (точное совпадение без учёта регистра, затем вхождение подстроки)."""
+    name = (name or "").strip().lower()
+    if not name:
+        return None, None
+    rows = bot.get_all_personal_budgets()
+    for r in rows:
+        if (r["display_name"] or "").strip().lower() == name:
+            return r["chat_id"], r["display_name"]
+    for r in rows:
+        display = (r["display_name"] or "").strip().lower()
+        if display and (name in display or display in name):
+            return r["chat_id"], r["display_name"]
+    return None, None
+
+
+async def _tool_transfer_personal_budget(chat_id: int, who: str, args: dict) -> dict:
+    to_name = str(args.get("to_name") or "").strip()
+    amount = float(args.get("amount") or 0)
+    if amount <= 0:
+        return {"ok": False, "error": "Сумма перевода должна быть больше нуля."}
+
+    to_chat_id, resolved_name = _find_household_chat_id_by_name(to_name)
+    if to_chat_id is None:
+        return {
+            "ok": False,
+            "error": (
+                f"Не нашёл члена семьи «{to_name}» среди тех, у кого задан личный бюджет."
+            ),
+        }
+    if to_chat_id == chat_id:
+        return {"ok": False, "error": "Нельзя перевести самому себе."}
+
+    confirm = bool(args.get("confirm"))
+    if not confirm:
+        return {
+            "ok": False,
+            "needs_confirmation": True,
+            "to_name": resolved_name,
+            "amount": amount,
+            "message": (
+                f"Подтверди у пользователя: перевести {amount:.0f} из личного бюджета "
+                f"{who} в личный бюджет {resolved_name}? Выполни перевод (вызови этот же "
+                "инструмент повторно с confirm=true) только после явного «да» в ответе "
+                "пользователя."
+            ),
+        }
+
+    ok, error = bot.transfer_personal_budget(chat_id, to_chat_id, amount)
+    if not ok:
+        return {"ok": False, "error": error}
+    return {"ok": True, "transferred": amount, "to_name": resolved_name}
+
+
 CATEGORY_SIMILARITY_SCHEMA = genai_types.Schema(
     type=genai_types.Type.OBJECT,
     properties={
@@ -536,9 +677,12 @@ TOOL_IMPL = {
     "delete_expense": _tool_delete_expense,
     "add_shopping_items": _tool_add_shopping_items,
     "mark_shopping_items_done": _tool_mark_shopping_done,
+    "delete_shopping_items": _tool_delete_shopping_items,
     "get_shopping_list": _tool_get_shopping_list,
     "get_balance": _tool_get_balance,
     "create_category": _tool_create_category,
+    "set_personal_budget": _tool_set_personal_budget,
+    "transfer_personal_budget": _tool_transfer_personal_budget,
 }
 
 
@@ -564,6 +708,12 @@ def _build_agent_system_instruction() -> str:
         "названием. Если create_category вернёт needs_confirmation — спроси "
         "пользователя, как в message, и действуй по его ответу (confirm=true для "
         "создания отдельной категории, или просто используй предложенную существующую)."
+        "transfer_personal_budget двигает реальные деньги между членами семьи — "
+        "ВСЕГДА вызывай его первый раз без confirm, перескажи пользователю вопрос из "
+        "message, и только при явном согласии в следующем сообщении вызови его повторно "
+        "с confirm=true. Без явного 'да'/согласия от пользователя confirm=true "
+        "передавать нельзя. set_personal_budget (свой собственный бюджет пользователя) "
+        "такого подтверждения не требует — это не перевод денег другому человеку. "
         "После вызова инструмента кратко и по-человечески сообщи результат пользователю "
         "на русском языке."
     )
