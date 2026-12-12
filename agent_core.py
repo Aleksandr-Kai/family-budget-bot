@@ -99,13 +99,28 @@ TOOL_RECORD_EXPENSE = genai_types.FunctionDeclaration(
 
 TOOL_LIST_RECENT_EXPENSES = genai_types.FunctionDeclaration(
     name="list_recent_expenses",
-    description="Показать последние траты пользователя за сегодня или за указанное число дней.",
+    description=(
+        "Показать траты пользователя. Если речь о конкретном календарном дне — "
+        "«сегодня» или «вчера» — передавай period: он даёт точные границы суток "
+        "(с полуночи до полуночи). days — это НЕ календарный день, а просто окно "
+        "в N суток назад от текущего момента, оно частично захватывает соседний день "
+        "и не годится для вопроса именно про «вчера»."
+    ),
     parameters=genai_types.Schema(
         type=genai_types.Type.OBJECT,
         properties={
+            "period": genai_types.Schema(
+                type=genai_types.Type.STRING,
+                enum=["today", "yesterday"],
+                description="Точный календарный день: today — сегодня, yesterday — вчера",
+            ),
             "days": genai_types.Schema(
                 type=genai_types.Type.INTEGER,
-                description="За сколько последних дней показать траты (по умолчанию 1 — сегодня)",
+                description=(
+                    "За сколько последних суток показать траты, считая назад от текущего "
+                    "момента (по умолчанию 1). Используй только если period не подходит "
+                    "(например, пользователь спросил «за последние 3 дня»)."
+                ),
             ),
         },
     ),
@@ -120,7 +135,11 @@ TOOL_EDIT_EXPENSE = genai_types.FunctionDeclaration(
         "«поправь сумму за хлеб»), обязательно передай это название в target_description "
         "— иначе может по ошибке исправиться более поздняя трата, а не та, что названа. "
         "target_description не передавай только если пользователь явно имеет в виду "
-        "самую последнюю добавленную трату, не называя её."
+        "самую последнюю добавленную трату, не называя её. Если пользователь заодно "
+        "назвал текущую сумму трат (например «исправь торт, у меня было 100» — тут 100 "
+        "это target_amount), передай её в target_amount: инструмент сверит её с "
+        "фактической суммой и вернёт needs_confirmation, если они не совпадают — это "
+        "защита от правки не той траты, если пользователь ошибся/забыл сумму."
     ),
     parameters=genai_types.Schema(
         type=genai_types.Type.OBJECT,
@@ -129,6 +148,10 @@ TOOL_EDIT_EXPENSE = genai_types.FunctionDeclaration(
                 type=genai_types.Type.STRING,
                 description="Название/описание той траты, которую правим, если пользователь его назвал",
             ),
+            "target_amount": genai_types.Schema(
+                type=genai_types.Type.NUMBER,
+                description="Сумма, которую назвал пользователь для этой траты (для проверки, та ли это трата)",
+            ),
             "new_amount": genai_types.Schema(type=genai_types.Type.NUMBER),
             "new_description": genai_types.Schema(type=genai_types.Type.STRING),
             "new_category": genai_types.Schema(
@@ -136,6 +159,13 @@ TOOL_EDIT_EXPENSE = genai_types.FunctionDeclaration(
                 description=(
                     "Новая категория — только одна из уже существующих (см. системную "
                     "инструкцию). Если нужной нет — сначала вызови create_category."
+                ),
+            ),
+            "confirm": genai_types.Schema(
+                type=genai_types.Type.BOOLEAN,
+                description=(
+                    "true только после того, как пользователь подтвердил правку несмотря "
+                    "на несовпадение target_amount с фактической суммой"
                 ),
             ),
         },
@@ -147,7 +177,11 @@ TOOL_DELETE_LAST_EXPENSE = genai_types.FunctionDeclaration(
     description=(
         "Удалить одну трату пользователя. ВАЖНО: если пользователь назвал, какую "
         "трату удалить, передай её название в target_description — иначе может "
-        "удалиться не та (более поздняя) трата."
+        "удалиться не та (более поздняя) трата. Если пользователь заодно назвал сумму "
+        "этой траты (например «удали торт на 100 рублей» — тут 100 это target_amount), "
+        "передай её в target_amount: инструмент сверит её с фактической суммой и "
+        "вернёт needs_confirmation, если они не совпадают — не ту трату мог вспомнить "
+        "пользователь (например, она уже была исправлена раньше)."
     ),
     parameters=genai_types.Schema(
         type=genai_types.Type.OBJECT,
@@ -155,6 +189,17 @@ TOOL_DELETE_LAST_EXPENSE = genai_types.FunctionDeclaration(
             "target_description": genai_types.Schema(
                 type=genai_types.Type.STRING,
                 description="Название/описание той траты, которую удаляем, если пользователь его назвал",
+            ),
+            "target_amount": genai_types.Schema(
+                type=genai_types.Type.NUMBER,
+                description="Сумма, которую назвал пользователь для этой траты (для проверки, та ли это трата)",
+            ),
+            "confirm": genai_types.Schema(
+                type=genai_types.Type.BOOLEAN,
+                description=(
+                    "true только после того, как пользователь подтвердил удаление несмотря "
+                    "на несовпадение target_amount с фактической суммой"
+                ),
             ),
         },
     ),
@@ -500,23 +545,72 @@ def _find_target_expense_id(chat_id: int, target_description: str):
 
 
 async def _tool_list_recent_expenses(chat_id: int, who: str, args: dict) -> dict:
-    days = int(args.get("days") or 1)
     from datetime import timedelta
 
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    period = (args.get("period") or "").strip().lower()
+    until = None
+    if period in ("today", "yesterday"):
+        day_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        if period == "yesterday":
+            day_start -= timedelta(days=1)
+            until = (day_start + timedelta(days=1)).isoformat()
+        since = day_start.isoformat()
+    else:
+        days = int(args.get("days") or 1)
+        since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+
     conn = bot.get_conn()
-    rows = conn.execute(
-        "SELECT e.id, e.amount, e.description, c.name AS category "
-        "FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
-        "WHERE e.chat_id = ? AND e.created_at >= ? ORDER BY e.id",
-        (chat_id, since),
-    ).fetchall()
+    if until is not None:
+        rows = conn.execute(
+            "SELECT e.id, e.amount, e.description, c.name AS category "
+            "FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
+            "WHERE e.chat_id = ? AND e.created_at >= ? AND e.created_at < ? ORDER BY e.id",
+            (chat_id, since, until),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT e.id, e.amount, e.description, c.name AS category "
+            "FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
+            "WHERE e.chat_id = ? AND e.created_at >= ? ORDER BY e.id",
+            (chat_id, since),
+        ).fetchall()
     conn.close()
     items = [
         {"id": r["id"], "amount": r["amount"], "description": r["description"], "category": r["category"]}
         for r in rows
     ]
     return {"ok": True, "expenses": items}
+
+
+def _check_target_amount_mismatch(target_id: int, target_amount, confirm: bool):
+    """Если пользователь назвал сумму трат, которую правит/удаляет, сверяет её
+    с тем, что реально хранится — несовпадение означает, что пользователь,
+    скорее всего, забыл о более раннем исправлении и имеет в виду не ту
+    запись (см. инцидент с «Торт», который удалили по сумме 100, хотя он был
+    уже исправлен на 500). Возвращает dict needs_confirmation или None, если
+    всё совпадает / проверка не требуется / уже подтверждено."""
+    if target_amount is None or confirm:
+        return None
+    row = bot.get_expenses_by_ids([target_id])
+    if not row:
+        return None
+    actual = row[0]["amount"]
+    description = row[0]["description"]
+    if abs(actual - float(target_amount)) <= 0.01:
+        return None
+    return {
+        "ok": False,
+        "needs_confirmation": True,
+        "actual_amount": actual,
+        "description": description,
+        "message": (
+            f"У меня записана трата «{description}» на {actual}, а не на "
+            f"{target_amount}, как сказал пользователь — похоже, сумму уже меняли "
+            "раньше. Перескажи это пользователю и спроси, точно ли нужно продолжать "
+            "именно с этой тратой. Если подтвердит — вызови этот же инструмент снова "
+            "с теми же аргументами и confirm=true."
+        ),
+    }
 
 
 async def _tool_edit_expense(chat_id: int, who: str, args: dict) -> dict:
@@ -529,6 +623,9 @@ async def _tool_edit_expense(chat_id: int, who: str, args: dict) -> dict:
                 f"Не нашёл трату «{hint}» для исправления." if hint else "Нет трат для исправления."
             ),
         }
+    mismatch = _check_target_amount_mismatch(target_id, args.get("target_amount"), bool(args.get("confirm")))
+    if mismatch is not None:
+        return mismatch
     if "new_amount" in args and args["new_amount"] is not None:
         bot.correct_expenses_amount([target_id], float(args["new_amount"]))
     if "new_description" in args and args["new_description"]:
@@ -559,6 +656,9 @@ async def _tool_delete_expense(chat_id: int, who: str, args: dict) -> dict:
                 f"Не нашёл трату «{hint}» для удаления." if hint else "Нет трат для удаления."
             ),
         }
+    mismatch = _check_target_amount_mismatch(target_id, args.get("target_amount"), bool(args.get("confirm")))
+    if mismatch is not None:
+        return mismatch
     bot.delete_expenses_by_ids([target_id])
     return {"ok": True, "deleted_expense_id": target_id}
 
@@ -978,6 +1078,12 @@ def _build_agent_system_instruction() -> str:
         "словом) — без этого может исправиться не та трата, которая была добавлена позже. "
         "Пропускай target_description только если пользователь буквально имеет в виду "
         "'последнее', не называя товар/услугу. "
+        "Если пользователь заодно называет сумму той траты, которую правит/удаляет "
+        "(например «удали торт на 100» или «у меня было 100» в контексте правки) — "
+        "передай её в target_amount. Если инструмент вернёт needs_confirmation — значит "
+        "сумма не совпала с реально сохранённой (скорее всего, её уже меняли раньше): "
+        "перескажи message пользователю и действуй по его ответу, вызывая инструмент "
+        "повторно с confirm=true только при явном согласии. "
         f"Текущие категории трат: {categories}. В record_expense/edit_expense указывай "
         "категорию только из этого списка, если пользователь явно её назвал. Если "
         "пользователь просит категорию, которой нет в списке — не придумывай и не "
