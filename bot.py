@@ -1179,6 +1179,16 @@ def get_base_currency() -> str:
     return row["base"] if row else "KGS"
 
 
+CURRENCY_NAMES = {"KGS": "сом", "RUB": "рублей", "USD": "долларов"}
+
+
+def get_currency_name() -> str:
+    """Человекочитаемое название настроенной валюты для текстовых ответов —
+    например, для ИИ-агента, чтобы он не выдумывал валюту сам (см. get_base_currency())."""
+    code = get_base_currency()
+    return CURRENCY_NAMES.get(code, code)
+
+
 def set_base_currency(code: str):
     conn = get_conn()
     conn.execute(
