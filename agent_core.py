@@ -100,26 +100,27 @@ TOOL_RECORD_EXPENSE = genai_types.FunctionDeclaration(
 TOOL_LIST_RECENT_EXPENSES = genai_types.FunctionDeclaration(
     name="list_recent_expenses",
     description=(
-        "Показать траты пользователя. Если речь о конкретном календарном дне — "
-        "«сегодня» или «вчера» — передавай period: он даёт точные границы суток "
-        "(с полуночи до полуночи). days — это НЕ календарный день, а просто окно "
-        "в N суток назад от текущего момента, оно частично захватывает соседний день "
-        "и не годится для вопроса именно про «вчера»."
+        "Показать траты пользователя за календарный диапазон дат (с полуночи "
+        "date_from до полуночи после date_to, обе границы включительно). Это "
+        "универсальный способ: сам вычисли date_from/date_to из текущей даты "
+        "(она есть в системной инструкции) и того, как пользователь описал период — "
+        "«вчера», «11 декабря», «позавчера», «с 1 по 5 декабря», «на прошлой неделе», "
+        "«за последние 3 дня» — всё это просто разные способы получить даты, не "
+        "привязывайся к конкретным словам. Если указать только date_from — "
+        "считается один день. Без аргументов — сегодня."
     ),
     parameters=genai_types.Schema(
         type=genai_types.Type.OBJECT,
         properties={
-            "period": genai_types.Schema(
+            "date_from": genai_types.Schema(
                 type=genai_types.Type.STRING,
-                enum=["today", "yesterday"],
-                description="Точный календарный день: today — сегодня, yesterday — вчера",
+                description="Начало диапазона, включительно, формат YYYY-MM-DD",
             ),
-            "days": genai_types.Schema(
-                type=genai_types.Type.INTEGER,
+            "date_to": genai_types.Schema(
+                type=genai_types.Type.STRING,
                 description=(
-                    "За сколько последних суток показать траты, считая назад от текущего "
-                    "момента (по умолчанию 1). Используй только если period не подходит "
-                    "(например, пользователь спросил «за последние 3 дня»)."
+                    "Конец диапазона, включительно, формат YYYY-MM-DD. "
+                    "Если не передать — равен date_from (один день)."
                 ),
             ),
         },
@@ -547,39 +548,41 @@ def _find_target_expense_id(chat_id: int, target_description: str):
 async def _tool_list_recent_expenses(chat_id: int, who: str, args: dict) -> dict:
     from datetime import timedelta
 
-    period = (args.get("period") or "").strip().lower()
-    until = None
-    if period in ("today", "yesterday"):
-        day_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-        if period == "yesterday":
-            day_start -= timedelta(days=1)
-            until = (day_start + timedelta(days=1)).isoformat()
-        since = day_start.isoformat()
-    else:
-        days = int(args.get("days") or 1)
-        since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    date_from_str = (args.get("date_from") or "").strip()
+    date_to_str = (args.get("date_to") or "").strip()
+
+    try:
+        if date_from_str:
+            day_start = datetime.strptime(date_from_str, "%Y-%m-%d")
+        else:
+            day_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = (
+            datetime.strptime(date_to_str, "%Y-%m-%d") if date_to_str else day_start
+        ) + timedelta(days=1)
+    except ValueError:
+        return {
+            "ok": False,
+            "error": "Неверный формат даты в date_from/date_to — нужен YYYY-MM-DD.",
+        }
 
     conn = bot.get_conn()
-    if until is not None:
-        rows = conn.execute(
-            "SELECT e.id, e.amount, e.description, c.name AS category "
-            "FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
-            "WHERE e.chat_id = ? AND e.created_at >= ? AND e.created_at < ? ORDER BY e.id",
-            (chat_id, since, until),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT e.id, e.amount, e.description, c.name AS category "
-            "FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
-            "WHERE e.chat_id = ? AND e.created_at >= ? ORDER BY e.id",
-            (chat_id, since),
-        ).fetchall()
+    rows = conn.execute(
+        "SELECT e.id, e.amount, e.description, c.name AS category "
+        "FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
+        "WHERE e.chat_id = ? AND e.created_at >= ? AND e.created_at < ? ORDER BY e.id",
+        (chat_id, day_start.isoformat(), day_end.isoformat()),
+    ).fetchall()
     conn.close()
     items = [
         {"id": r["id"], "amount": r["amount"], "description": r["description"], "category": r["category"]}
         for r in rows
     ]
-    return {"ok": True, "expenses": items}
+    return {
+        "ok": True,
+        "expenses": items,
+        "date_from": day_start.strftime("%Y-%m-%d"),
+        "date_to": (day_end - timedelta(days=1)).strftime("%Y-%m-%d"),
+    }
 
 
 def _check_target_amount_mismatch(target_id: int, target_amount, confirm: bool):
@@ -1063,9 +1066,21 @@ TOOL_IMPL = {
 }
 
 
+_WEEKDAYS_RU = [
+    "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье",
+]
+
+
 def _build_agent_system_instruction() -> str:
     categories = ", ".join(bot.get_categories())
+    now = datetime.now()
+    today_str = f"{now.strftime('%Y-%m-%d')} ({_WEEKDAYS_RU[now.weekday()]})"
     return (
+        f"Сегодня {today_str}. Используй эту дату, чтобы самостоятельно вычислять любые "
+        "даты и диапазоны, которые упоминает пользователь — «вчера», «позавчера», "
+        "«11 декабря», «на прошлой неделе», «за последние 3 дня» и т.п. — и передавать "
+        "их в инструменты как конкретные YYYY-MM-DD. Не полагайся на то, что инструмент "
+        "сам поймёт человеческую формулировку даты — считать её должен ты. "
         "Ты — помощник семейного бюджетного бота в Telegram. Твоя задача — помогать "
         "вести учёт трат, список покупок и личный бюджет через вызов инструментов (tools). "
         "Никогда не придумывай суммы или названия товаров — используй только то, что "
