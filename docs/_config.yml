@@ -9,8 +9,6 @@ lang: ru
 url: "https://aleksandr-kai.github.io"
 baseurl: "/family-budget-bot"
 github_username: Aleksandr-Kai
-twitter:
-  card: summary
 plugins:
   - jekyll-seo-tag
   - jekyll-sitemap
