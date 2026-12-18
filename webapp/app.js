@@ -217,6 +217,18 @@ document.getElementById("base-currency-submit").addEventListener("click", async 
   }
 });
 
+document.getElementById("budget-sign").addEventListener("click", () => {
+  const input = document.getElementById("budget-input");
+  if (input.value.startsWith("+")) {
+    input.value = "-" + input.value.slice(1);
+  } else if (input.value.startsWith("-")) {
+    input.value = input.value.slice(1);
+  } else {
+    input.value = "+" + input.value;
+  }
+  input.focus();
+});
+
 document.getElementById("budget-submit").addEventListener("click", async () => {
   const input = document.getElementById("budget-input");
   const hint = document.getElementById("budget-hint");

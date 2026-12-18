@@ -81,10 +81,21 @@ html, body {
 }
 .budget-form input {
   flex: 1;
+  min-width: 0;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   font-size: 0.95rem;
+}
+.sign-btn {
+  flex: 0 0 auto;
+  width: 40px;
+  padding: 0;
+  font-size: 1.1rem;
+  font-weight: 700;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
 }
 button {
   background: var(--accent);
