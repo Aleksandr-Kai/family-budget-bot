@@ -25,6 +25,7 @@ from telegram import (
     MenuButtonDefault,
     MenuButtonWebApp,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
     WebAppInfo,
 )
@@ -310,6 +311,19 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
     # голосового ввода) — отсюда ощущение, что меню "постоянно пропадает".
     is_persistent=True,
 )
+
+# Переключатель: клавиатура с быстрыми командами временно отключена (переходим
+# на ИИ-агента с обычным текстом), но код не удалён — верни True, чтобы вернуть
+# её обратно.
+SHOW_MENU_KEYBOARD = True
+
+
+def menu_keyboard():
+    """Разметка клавиатуры для reply_markup: обычное меню, если оно включено
+    (SHOW_MENU_KEYBOARD), иначе явный ReplyKeyboardRemove(), чтобы убрать с
+    экрана уже показанную ранее клавиатуру."""
+    return MAIN_MENU_KEYBOARD if SHOW_MENU_KEYBOARD else ReplyKeyboardRemove()
+
 
 # Кнопка "Убрать выполненное" — инлайн-кнопка под списком покупок (не
 # ломает главное меню-клавиатуру), появляется только если есть вычёркнутые
@@ -2449,7 +2463,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "ссылку, по которой они сразу получат доступ, без вашего "
             "подтверждения на каждого."
         )
-        await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU_KEYBOARD)
+        await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard())
         return
 
     # Переход по инвайт-ссылке (t.me/<bot>?start=inv_<code>) — доступ сразу,
@@ -2466,7 +2480,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not await ensure_access(update, context):
         return
-    await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU_KEYBOARD)
+    await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard())
     if is_admin(chat_id):
         await update.message.reply_text(
             "Вы администратор. /invite — ссылка для мгновенного доступа "
@@ -2514,7 +2528,7 @@ async def _cancel_budget_wait_after_timeout(chat_id: int, context: ContextTypes.
         await context.bot.send_message(
             chat_id,
             "⌛ Время на ввод суммы бюджета истекло, отменено.",
-            reply_markup=MAIN_MENU_KEYBOARD,
+            reply_markup=menu_keyboard(),
         )
     except Exception:
         logger.exception("Не удалось отправить уведомление об истечении таймаута ввода бюджета")
@@ -3199,7 +3213,7 @@ async def try_handle_with_agent(update: Update, chat_id: int, who: str, text: st
     import agent_core
 
     agent_core.init_agent_db()
-    reply, image_paths = await agent_core.agent_turn(chat_id, who, text)
+    reply, image_paths, report_chunks = await agent_core.agent_turn(chat_id, who, text)
     for path in image_paths:
         try:
             with open(path, "rb") as f:
@@ -3208,8 +3222,13 @@ async def try_handle_with_agent(update: Update, chat_id: int, who: str, text: st
             logger.exception("Не удалось отправить картинку таблицы %s", path)
     if image_paths:
         shutil.rmtree(os.path.dirname(image_paths[0]), ignore_errors=True)
+    for chunk in report_chunks:
+        try:
+            await update.message.reply_text(f"<pre>{chunk}</pre>", parse_mode=ParseMode.HTML)
+        except Exception:
+            logger.exception("Не удалось отправить отчёт агента")
     if reply:
-        await update.message.reply_text(reply, reply_markup=MAIN_MENU_KEYBOARD)
+        await update.message.reply_text(reply, reply_markup=menu_keyboard())
     return True
 
 
@@ -3240,14 +3259,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get("awaiting_personal_budget"):
         if text.strip() == CANCEL_TEXT:
             context.user_data.pop("awaiting_personal_budget", None)
-            await update.message.reply_text("Отменено.", reply_markup=MAIN_MENU_KEYBOARD)
+            await update.message.reply_text("Отменено.", reply_markup=menu_keyboard())
             return
         amount, error = resolve_budget_amount(chat_id, text)
         if amount is not None:
             context.user_data.pop("awaiting_personal_budget", None)
             set_personal_budget(chat_id, amount, who)
             await update.message.reply_text(
-                f"Личный бюджет: {fmt(amount)}.", reply_markup=MAIN_MENU_KEYBOARD
+                f"Личный бюджет: {fmt(amount)}.", reply_markup=menu_keyboard()
             )
             return
         # Пока не введут число или не нажмут "Отмена" — остаёмся в режиме

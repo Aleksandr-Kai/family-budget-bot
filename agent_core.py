@@ -8,6 +8,7 @@ feature-флагом, только после того, как это будет
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -100,14 +101,19 @@ TOOL_RECORD_EXPENSE = genai_types.FunctionDeclaration(
 TOOL_LIST_RECENT_EXPENSES = genai_types.FunctionDeclaration(
     name="list_recent_expenses",
     description=(
-        "Показать траты пользователя за календарный диапазон дат (с полуночи "
-        "date_from до полуночи после date_to, обе границы включительно). Это "
-        "универсальный способ: сам вычисли date_from/date_to из текущей даты "
-        "(она есть в системной инструкции) и того, как пользователь описал период — "
-        "«вчера», «11 декабря», «позавчера», «с 1 по 5 декабря», «на прошлой неделе», "
-        "«за последние 3 дня» — всё это просто разные способы получить даты, не "
-        "привязывайся к конкретным словам. Если указать только date_from — "
-        "считается один день. Без аргументов — сегодня."
+        "Показать траты за календарный диапазон дат (с полуночи date_from до "
+        "полуночи после date_to, обе границы включительно). Это общий семейный "
+        "бюджет — инструмент возвращает траты ВСЕХ участников (не только того, "
+        "кто сейчас пишет агенту), у каждой траты есть поле added_by с именем "
+        "того, кто её добавил; если пользователь спрашивает про конкретного "
+        "человека («что потратила Ольга») — сам отфильтруй результат по added_by, "
+        "отдельного параметра для этого нет. "
+        "Диапазон дат — универсальный способ: сам вычисли date_from/date_to из "
+        "текущей даты (она есть в системной инструкции) и того, как пользователь "
+        "описал период — «вчера», «11 декабря», «позавчера», «с 1 по 5 декабря», "
+        "«на прошлой неделе», «за последние 3 дня» — всё это просто разные способы "
+        "получить даты, не привязывайся к конкретным словам. Если указать только "
+        "date_from — считается один день. Без аргументов — сегодня."
     ),
     parameters=genai_types.Schema(
         type=genai_types.Type.OBJECT,
@@ -130,7 +136,12 @@ TOOL_LIST_RECENT_EXPENSES = genai_types.FunctionDeclaration(
 TOOL_EDIT_EXPENSE = genai_types.FunctionDeclaration(
     name="edit_expense",
     description=(
-        "Исправить одну трату пользователя: сумму, название или категорию. "
+        "Исправить одну уже существующую трату пользователя: сумму, название или "
+        "категорию. Используй ТОЛЬКО когда пользователь явно просит исправить/поменять "
+        "ранее записанную трату — не вызывай этот инструмент просто потому, что новая "
+        "трата называется так же, как более ранняя (это обычная ситуация, например "
+        "«овощи» покупают не один раз в день) — такое сообщение нужно записывать как "
+        "новую трату через record_expense. "
         "Передавай только то поле, которое нужно поменять. ВАЖНО: если пользователь "
         "назвал словами, какую трату правит (например «исправь госпошлину» или "
         "«поправь сумму за хлеб»), обязательно передай это название в target_description "
@@ -356,13 +367,62 @@ TOOL_CREATE_CATEGORY = genai_types.FunctionDeclaration(
     ),
 )
 
+TOOL_RENDER_REPORT_AS_MESSAGE = genai_types.FunctionDeclaration(
+    name="render_report_as_message",
+    description=(
+        "Показать список/отчёт (заголовки + строки) отформатированным сообщением с "
+        "выровненными колонками — именно так показывает отчёты старый бот (моноширинный "
+        "блок в Telegram). Используй это как основной, предпочтительный способ ответа "
+        "на любой вопрос со списком или таблицей данных — траты, история бюджета, "
+        "остатки по людям, список покупок и т.п. — вместо того чтобы пересказывать "
+        "строки обычным текстом. Не придумывай данные: headers и rows должны быть "
+        "построены из того, что уже получено другими инструментами в этом диалоге, а не "
+        "из памяти — если нужных данных ещё нет, сначала вызови соответствующий "
+        "инструмент (например list_recent_expenses или get_budget_history), и только "
+        "потом render_report_as_message. footer_lines — опциональные строки под "
+        "таблицей без колонок (например «Итого: 1864»). Длинные отчёты автоматически "
+        "разбиваются на несколько сообщений и будут отправлены пользователю сами после "
+        "вызова — тебе нужно только коротко подтвердить текстом, не пересказывая "
+        "содержимое. Для рендера в картинку (render_table_as_image) используй только "
+        "когда пользователь явно попросил именно картинку/изображение."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "title": genai_types.Schema(
+                type=genai_types.Type.STRING, description="Заголовок отчёта (опционально)"
+            ),
+            "headers": genai_types.Schema(
+                type=genai_types.Type.ARRAY,
+                items=genai_types.Schema(type=genai_types.Type.STRING),
+                description="Названия столбцов",
+            ),
+            "rows": genai_types.Schema(
+                type=genai_types.Type.ARRAY,
+                items=genai_types.Schema(
+                    type=genai_types.Type.ARRAY,
+                    items=genai_types.Schema(type=genai_types.Type.STRING),
+                ),
+                description="Строки таблицы: каждая строка — массив значений в том же порядке, что headers",
+            ),
+            "footer_lines": genai_types.Schema(
+                type=genai_types.Type.ARRAY,
+                items=genai_types.Schema(type=genai_types.Type.STRING),
+                description="Опциональные строки итогов под таблицей, без колонок",
+            ),
+        },
+        required=["headers", "rows"],
+    ),
+)
+
 TOOL_RENDER_TABLE_AS_IMAGE = genai_types.FunctionDeclaration(
     name="render_table_as_image",
     description=(
         "Отрисовать таблицу (заголовки + строки) в виде одной или нескольких "
         "картинок фиксированного размера. Используй ТОЛЬКО когда пользователь явно "
-        "попросил показать информацию таблицей/в виде таблицы — в остальных случаях "
-        "отвечай обычным текстом. Не придумывай данные: headers и rows должны быть "
+        "попросил показать информацию именно картинкой/изображением — для обычных "
+        "списков и отчётов используй render_report_as_message, он читается лучше и "
+        "привычнее. Не придумывай данные: headers и rows должны быть "
         "построены из того, что уже получено другими инструментами в этом диалоге "
         "(список трат, история бюджета, список покупок и т.п.), а не из памяти — если "
         "нужных данных ещё нет, сначала вызови соответствующий инструмент (например "
@@ -422,6 +482,7 @@ ALL_TOOLS = genai_types.Tool(
         TOOL_CREATE_CATEGORY,
         TOOL_SET_PERSONAL_BUDGET,
         TOOL_TRANSFER_PERSONAL_BUDGET,
+        TOOL_RENDER_REPORT_AS_MESSAGE,
         TOOL_RENDER_TABLE_AS_IMAGE,
         TOOL_RESTART_MINIAPP,
     ]
@@ -567,14 +628,20 @@ async def _tool_list_recent_expenses(chat_id: int, who: str, args: dict) -> dict
 
     conn = bot.get_conn()
     rows = conn.execute(
-        "SELECT e.id, e.amount, e.description, c.name AS category "
+        "SELECT e.id, e.amount, e.description, e.added_by, c.name AS category "
         "FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
-        "WHERE e.chat_id = ? AND e.created_at >= ? AND e.created_at < ? ORDER BY e.id",
-        (chat_id, day_start.isoformat(), day_end.isoformat()),
+        "WHERE e.created_at >= ? AND e.created_at < ? ORDER BY e.id",
+        (day_start.isoformat(), day_end.isoformat()),
     ).fetchall()
     conn.close()
     items = [
-        {"id": r["id"], "amount": r["amount"], "description": r["description"], "category": r["category"]}
+        {
+            "id": r["id"],
+            "amount": r["amount"],
+            "description": r["description"],
+            "category": r["category"],
+            "added_by": r["added_by"],
+        }
         for r in rows
     ]
     return {
@@ -1024,6 +1091,9 @@ async def _tool_render_table_as_image(chat_id: int, who: str, args: dict) -> dic
     rows = args.get("rows") or []
     if not headers:
         return {"ok": False, "error": "Не переданы заголовки таблицы (headers)."}
+    validation_error = _validate_table_args(headers, rows)
+    if validation_error:
+        return {"ok": False, "error": validation_error}
     truncated = False
     if len(rows) > MAX_TABLE_ROWS:
         rows = rows[:MAX_TABLE_ROWS]
@@ -1039,6 +1109,108 @@ async def _tool_render_table_as_image(chat_id: int, who: str, args: dict) -> dic
         result["truncated"] = True
         result["message"] = f"Показаны только первые {MAX_TABLE_ROWS} строк."
     return result
+
+
+REPORT_MAX_COL_WIDTH = 24
+
+
+def _validate_table_args(headers: list, rows: list):
+    """Проверяет, что rows действительно построчные записи (по одному значению на
+    каждый header), а не столбцы/вложенные списки — такое изредка присылает модель,
+    и из этого получается нечитаемая "['27', '20', …" каша вместо таблицы. Возвращает
+    текст ошибки для модели или None, если всё в порядке."""
+    ncols = len(headers)
+    for i, row in enumerate(rows):
+        if not isinstance(row, (list, tuple)) or len(row) != ncols:
+            return (
+                f"Строка rows[{i}] = {row!r} не подходит: в каждой строке должно быть "
+                f"ровно {ncols} значений — по одному на каждый header, в том же порядке. "
+                "rows — это список ЗАПИСЕЙ (например, одна трата — одна строка), а не "
+                "список столбцов со всеми значениями сразу. Пересобери данные по одной "
+                "записи на строку и вызови инструмент заново."
+            )
+        for cell in row:
+            if isinstance(cell, (list, tuple, dict)):
+                return (
+                    f"В строке rows[{i}] значение {cell!r} — это список/объект, а "
+                    "должно быть простым текстом или числом. Разложи данные по одной "
+                    "записи на строку (без вложенных списков в ячейках) и вызови "
+                    "инструмент заново."
+                )
+    return None
+
+
+def _render_report_text(title, headers: list, rows: list, footer_lines: list) -> list:
+    """Строит моноширинный отчёт (как старые /today, /balance) и разбивает его
+    на куски, безопасно помещающиеся в одно сообщение Telegram с <pre>."""
+    headers = [html.escape(str(h)) for h in headers]
+    str_rows = [[html.escape(str(cell)) for cell in row] for row in rows]
+
+    col_widths = []
+    for i, h in enumerate(headers):
+        col_cells = [r[i] if i < len(r) else "" for r in str_rows]
+        width = max([len(h)] + [len(c) for c in col_cells])
+        col_widths.append(min(width, REPORT_MAX_COL_WIDTH))
+
+    def fit(cell: str, width: int) -> str:
+        return cell if len(cell) <= width else cell[: width - 1] + "…"
+
+    def format_row(cells: list) -> str:
+        parts = []
+        for i, w in enumerate(col_widths):
+            cell = cells[i] if i < len(cells) else ""
+            parts.append(f"{fit(cell, w):<{w}}")
+        return " ".join(parts).rstrip()
+
+    lines = []
+    if title:
+        lines.append(html.escape(str(title)))
+        lines.append("")
+    lines.append(format_row(headers))
+    lines.append("-" * (sum(col_widths) + len(col_widths) - 1))
+    for row in str_rows:
+        lines.append(format_row(row))
+    if footer_lines:
+        lines.append("-" * (sum(col_widths) + len(col_widths) - 1))
+        lines.extend(html.escape(str(l)) for l in footer_lines)
+
+    chunks = []
+    current: list = []
+    current_len = 0
+    for line in lines:
+        added_len = len(line) + 1
+        if current and current_len + added_len > bot.TELEGRAM_MESSAGE_LIMIT:
+            chunks.append("\n".join(current))
+            current = []
+            current_len = 0
+        current.append(line)
+        current_len += added_len
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+async def _tool_render_report_as_message(chat_id: int, who: str, args: dict) -> dict:
+    headers = args.get("headers") or []
+    rows = args.get("rows") or []
+    if not headers:
+        return {"ok": False, "error": "Не переданы заголовки отчёта (headers)."}
+    validation_error = _validate_table_args(headers, rows)
+    if validation_error:
+        return {"ok": False, "error": validation_error}
+    title = args.get("title")
+    footer_lines = args.get("footer_lines") or []
+    try:
+        chunks = _render_report_text(title, headers, rows, footer_lines)
+    except Exception as e:
+        logger.exception("Report text render failed")
+        return {"ok": False, "error": f"Не удалось отформатировать отчёт: {e}"}
+    return {
+        "ok": True,
+        "report_chunks": chunks,
+        "chunk_count": len(chunks),
+        "row_count": len(rows),
+    }
 
 
 async def _tool_restart_miniapp(chat_id: int, who: str, args: dict) -> dict:
@@ -1061,6 +1233,7 @@ TOOL_IMPL = {
     "create_category": _tool_create_category,
     "set_personal_budget": _tool_set_personal_budget,
     "transfer_personal_budget": _tool_transfer_personal_budget,
+    "render_report_as_message": _tool_render_report_as_message,
     "render_table_as_image": _tool_render_table_as_image,
     "restart_miniapp": _tool_restart_miniapp,
 }
@@ -1093,6 +1266,15 @@ def _build_agent_system_instruction() -> str:
         "бюджетом — ответь обычным текстом без вызова инструментов. "
         "Если неясно, что именно пользователь хочет сделать — переспроси текстом, "
         "не вызывая инструменты наугад. "
+        "По умолчанию любое сообщение о покупке/оплате — это НОВАЯ трата через "
+        "record_expense, даже если сегодня уже была трата с таким же названием "
+        "(например, «овощи» утром и «овощи» вечером — это ДВЕ разные траты, а не "
+        "повтор одной). Вызывай edit_expense ВМЕСТО record_expense только если "
+        "пользователь явно просит исправить/поменять уже существующую запись — словами "
+        "вроде «исправь», «поменяй», «я ошибся», «на самом деле это было...», «поправь "
+        "сумму» и т.п. Само по себе совпадение названия с более ранней тратой — НЕ повод "
+        "считать это правкой. Если не уверен, правка это или новая трата — переспроси "
+        "пользователя, не вызывая edit_expense наугад. "
         "В edit_expense и delete_expense ВСЕГДА передавай target_description, если "
         "пользователь хоть как-то назвал, какую трату правит или удаляет (даже одним "
         "словом) — без этого может исправиться не та трата, которая была добавлена позже. "
@@ -1123,11 +1305,20 @@ def _build_agent_system_instruction() -> str:
         "(*, **), подчёркивания (_), решётки (#) или обратные кавычки (`) для выделения "
         "или заголовков. Если нужен список — используй простые строки с дефисом или "
         "цифрой, без форматирования. "
-        "Если пользователь явно просит показать информацию таблицей/в виде таблицы — "
+        "Когда отвечаешь на вопрос со списком/отчётом (траты, история бюджета, остатки "
+        "по людям, список покупок и т.п.) — не пересказывай строки обычным текстом, а "
         "сначала получи нужные данные другими инструментами (если их ещё нет в этом "
-        "диалоге), затем вызови render_table_as_image с этими данными. Картинки с "
-        "таблицей уйдут пользователю отдельно — в текстовом ответе не пересказывай "
-        "содержимое таблицы, только коротко подтверди, что показал её."
+        "диалоге), затем вызови render_report_as_message с этими данными — так отчёты "
+        "выглядят так же аккуратно, как у старого бота. render_table_as_image используй "
+        "только если пользователь явно попросил именно картинку/изображение. Отчёт "
+        "(текстовый или картинкой) уйдёт пользователю отдельным сообщением — в своём "
+        "текстовом ответе не пересказывай содержимое, только коротко подтверди, что "
+        "показал его. "
+        "В render_report_as_message держи минимум колонок, чтобы отчёт помещался по "
+        "ширине экрана телефона: для списка трат используй только Сумма/Категория/"
+        "Описание, БЕЗ колонки «Кто» — кто добавил трату, не показывай отдельной "
+        "колонкой, добавляй её только если пользователь явно спрашивает про "
+        "конкретного человека или прямо просит сравнить траты между людьми."
     )
 
 
@@ -1152,24 +1343,25 @@ def _strip_markdown_formatting(text: str) -> str:
 async def agent_turn(chat_id: int, who: str, user_text: str, max_tool_rounds: int = 4) -> tuple:
     """Один ход диалога с агентом: от сообщения пользователя до финального текста.
 
-    Возвращает (text, image_paths) — image_paths это пути к PNG-файлам таблиц
-    (см. render_table_as_image), которые вызывающий код должен отправить как
-    фото и затем удалить. Никогда не бросает исключение — вызывающий код
-    (bot.py) передаёт сообщение сюда безвозвратно: если тут что-то пошло не
-    так, повторная обработка тем же сообщением старой логикой привела бы к
-    задвоению записи, поэтому ошибки гасятся здесь и превращаются в обычный
-    ответ пользователю.
+    Возвращает (text, image_paths, report_chunks) — image_paths это пути к PNG-файлам
+    таблиц (см. render_table_as_image), которые вызывающий код должен отправить как
+    фото и затем удалить; report_chunks — готовые моноширинные тексты отчётов (см.
+    render_report_as_message), которые нужно отправить как есть с parse_mode=HTML в
+    обёртке <pre>. Никогда не бросает исключение — вызывающий код (bot.py) передаёт
+    сообщение сюда безвозвратно: если тут что-то пошло не так, повторная обработка тем
+    же сообщением старой логикой привела бы к задвоению записи, поэтому ошибки гасятся
+    здесь и превращаются в обычный ответ пользователю.
     """
     try:
         return await _agent_turn_inner(chat_id, who, user_text, max_tool_rounds)
     except Exception:
         logger.exception("agent_turn failed for chat_id=%s", chat_id)
-        return "Что-то пошло не так на стороне ИИ-агента. Попробуй переформулировать или повторить чуть позже.", []
+        return "Что-то пошло не так на стороне ИИ-агента. Попробуй переформулировать или повторить чуть позже.", [], []
 
 
 async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rounds: int) -> tuple:
     if not bot.gemini_client:
-        return "ИИ-агент недоступен: не задан GEMINI_API_KEY.", []
+        return "ИИ-агент недоступен: не задан GEMINI_API_KEY.", [], []
 
     history = get_recent_agent_history(chat_id, limit=12)
     contents = []
@@ -1181,6 +1373,7 @@ async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rou
 
     final_text = None
     pending_images = []
+    pending_reports = []
     for _ in range(max_tool_rounds):
         response = await bot.generate_content_with_retry(
             model=bot.GEMINI_MODEL,
@@ -1214,6 +1407,9 @@ async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rou
             image_paths = result.pop("image_paths", None)
             if image_paths:
                 pending_images.extend(image_paths)
+            report_chunks = result.pop("report_chunks", None)
+            if report_chunks:
+                pending_reports.extend(report_chunks)
             response_parts.append(
                 genai_types.Part(
                     function_response=genai_types.FunctionResponse(name=fc.name, response=result)
@@ -1227,7 +1423,7 @@ async def _agent_turn_inner(chat_id: int, who: str, user_text: str, max_tool_rou
     final_text = _strip_markdown_formatting(final_text)
 
     save_agent_message(chat_id, "model", final_text)
-    return final_text, pending_images
+    return final_text, pending_images, pending_reports
 
 
 # ---------------------------------------------------------------------------
@@ -1247,8 +1443,8 @@ if __name__ == "__main__":
             "покажи список покупок",
         ]:
             print(">>>", msg)
-            reply, image_paths = await agent_turn(test_chat_id, test_who, msg)
-            print("<<<", reply, image_paths)
+            reply, image_paths, report_chunks = await agent_turn(test_chat_id, test_who, msg)
+            print("<<<", reply, image_paths, report_chunks)
             print()
 
     asyncio.run(_manual_test())
