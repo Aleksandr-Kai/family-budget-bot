@@ -178,9 +178,27 @@ cloudflared tunnel --url http://127.0.0.1:8793
 
 Выданный адрес (`https://....trycloudflare.com`) впишите в `.env` как
 `EXPERIMENTAL_MINIAPP_URL` и перезапустите бота. У quick-туннеля адрес
-меняется при каждом перезапуске — для постоянной работы оформите оба
-процесса сервисами systemd (Linux/WSL) по аналогии с разделом про автозапуск
-выше.
+меняется при каждом перезапуске — в простом виде выше это придётся делать
+руками каждый раз.
+
+**Чтобы адрес подхватывался сам** (включая Windows/WSL), вместо ручного
+`cloudflared tunnel ...` используйте `scripts/tunnel_watch.sh` — он следит за
+туннелем, сам прописывает новый адрес в `.env` и перезапускает бота:
+
+- Если бот у вас автозапускается через systemd-сервис `money-control-bot`
+  (раздел "Автозапуск" выше) — просто:
+  ```bash
+  ./scripts/tunnel_watch.sh 8793 EXPERIMENTAL_MINIAPP_URL
+  ```
+  и оформите это тоже systemd-сервисом по тому же образцу, чтобы работало
+  постоянно.
+- Если автозапуск через `autostart.sh`/`start_windows.bat` (как на Windows) —
+  укажите свою команду перезапуска третьим и четвёртым аргументом:
+  ```bash
+  ./scripts/tunnel_watch.sh 8793 EXPERIMENTAL_MINIAPP_URL . "./stop.sh && ./autostart.sh"
+  ```
+  Эту команду тоже нужно держать запущенной постоянно — проще всего в фоне,
+  как и сам бот: `nohup ./scripts/tunnel_watch.sh 8793 EXPERIMENTAL_MINIAPP_URL . "./stop.sh && ./autostart.sh" >> tunnel.log 2>&1 &`
 
 </details>
 
