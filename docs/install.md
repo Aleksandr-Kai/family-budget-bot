@@ -12,7 +12,7 @@ title: Установка
 
 Выберите свою систему ниже и разверните инструкцию.
 
-<details>
+<details markdown="1">
 <summary><strong>Какую систему выбрать и что установится на компьютер</strong></summary>
 
 Если есть выбор, на чём ставить — **рекомендуем Linux** (подойдёт любой
@@ -39,7 +39,7 @@ WSL добавляет поверх Windows. На Windows всё тоже раб
 
 </details>
 
-<details>
+<details markdown="1">
 <summary><strong>Установка на Windows</strong></summary>
 
 Скачайте репозиторий (кнопка `Code` → `Download ZIP` на странице проекта,
@@ -74,7 +74,7 @@ https://aistudio.google.com/app/apikey → "Create API key".
 
 </details>
 
-<details>
+<details markdown="1">
 <summary><strong>Установка на Linux / macOS</strong></summary>
 
 Нужен Python 3.10 или новее и аккаунт в Telegram.
@@ -149,7 +149,7 @@ loginctl enable-linger "$USER"   # чтобы бот стартовал и бе�
 Список уже приглашённых и кнопку отозвать доступ у кого-то из них даёт
 команда `/members`.
 
-<details>
+<details markdown="1">
 <summary><strong>Мини-приложение (опционально)</strong></summary>
 
 `webapp_server.py` — экран в Telegram со сводками, бюджетами и списком
