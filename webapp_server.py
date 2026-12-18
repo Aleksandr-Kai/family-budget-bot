@@ -258,6 +258,7 @@ def api_dashboard():
         spent = bot.get_spent_since_by_chat(r["chat_id"], period_start)
         per_person.append(
             {
+                "chat_id": r["chat_id"],
                 "display_name": r["display_name"] or str(r["chat_id"]),
                 "budget": r["amount"],
                 "spent": spent,
@@ -379,6 +380,32 @@ def api_set_budget():
         return jsonify({"error": "Не удалось распознать сумму"}), 400
     bot.set_personal_budget(g.chat_id, amount, g.display_name)
     return jsonify({"amount": amount})
+
+
+@app.post("/api/budget/transfer")
+@require_auth
+def api_transfer_budget():
+    body = request.get_json(silent=True) or {}
+    try:
+        to_chat_id = int(body.get("to_chat_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "to_chat_id обязателен"}), 400
+    try:
+        amount = float(str(body.get("amount", "")).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Некорректная сумма"}), 400
+
+    ok, error = bot.transfer_personal_budget(g.chat_id, to_chat_id, amount)
+    if not ok:
+        return jsonify({"error": error}), 400
+
+    asyncio.run(
+        bot.notify_chat(
+            to_chat_id,
+            f"💸 {g.display_name} перевёл(а) вам {amount:g} сом в личный бюджет.",
+        )
+    )
+    return jsonify({"ok": True})
 
 
 @app.get("/api/shopping")

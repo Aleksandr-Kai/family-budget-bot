@@ -81,10 +81,21 @@ html, body {
 }
 .budget-form input {
   flex: 1;
+  min-width: 0;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   font-size: 0.95rem;
+}
+.sign-btn {
+  flex: 0 0 auto;
+  width: 40px;
+  padding: 0;
+  font-size: 1.1rem;
+  font-weight: 700;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
 }
 button {
   background: var(--accent);
@@ -242,6 +253,36 @@ button.secondary {
 .toast.hidden { display: none; }
 
 .empty { color: var(--muted); text-align: center; padding: 20px 0; }
+
+.list-row.clickable { cursor: pointer; }
+.list-row.clickable:active { background: var(--accent-bg); }
+
+.modal {
+  position: fixed;
+  top: 0; left: 0; right: 0; bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.modal.hidden { display: none; }
+.modal-backdrop {
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(0, 0, 0, 0.45);
+}
+.modal-card {
+  position: relative;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  width: calc(100% - 48px);
+  max-width: 360px;
+}
+#transfer-menu { display: flex; flex-direction: column; gap: 8px; }
+#transfer-menu.hidden { display: none; }
+#transfer-menu button { margin-top: 0; }
 
 @media (prefers-color-scheme: dark) {
   :root {

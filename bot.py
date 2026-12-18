@@ -1,6 +1,7 @@
 import asyncio
 import calendar
 import contextvars
+import difflib
 import html
 import json
 import logging
@@ -24,6 +25,7 @@ from telegram import (
     MenuButtonDefault,
     MenuButtonWebApp,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
     WebAppInfo,
 )
@@ -40,7 +42,7 @@ from telegram.ext import (
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "money_control.db")
+DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "money_control.db")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -59,6 +61,19 @@ DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 # умолчанию) или "deepseek". Второй, если для него задан ключ, используется
 # как запасной — автоматически, без дополнительной настройки.
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+
+# ИИ-агент (agent_core.py, function calling вместо жёстких regex-команд) —
+# выключен по умолчанию, включается через .env:
+#   AGENT_MODE_ENABLED=1
+#   AGENT_MODE_CHAT_IDS=204353957,5247323435   (пусто — значит для ВСЕХ чатов)
+# Старая (regex) логика при этом никуда не девается и продолжает работать
+# самостоятельно как запасной путь: если try_handle_with_agent() вернула
+# False (агент выключен — флагом, рантайм-кнопкой или списком chat_id),
+# сообщение обрабатывается ровно как раньше.
+AGENT_MODE_ENABLED = os.getenv("AGENT_MODE_ENABLED", "0").strip() == "1"
+AGENT_MODE_CHAT_IDS = {
+    int(x) for x in os.getenv("AGENT_MODE_CHAT_IDS", "").split(",") if x.strip().lstrip("-").isdigit()
+}
 
 # Пауз между повторными попытками при перегрузке Gemini (503) — сама
 # перегрузка почти всегда временная (со стороны Google), поэтому вместо
@@ -283,15 +298,45 @@ MENU_CATEGORIES = "📊 Итоги по категориям"
 MENU_SHOPPING = "🛒 Список покупок"
 MENU_BUDGET = "💰 Бюджет"
 MENU_SET_BUDGET = "✏️ Задать личный бюджет"
+MENU_COMMANDS = "📜 Команды"
 
-MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
-    [
-        [MENU_TODAY, MENU_SUMMARY],
-        [MENU_CATEGORIES, MENU_SHOPPING],
-        [MENU_BUDGET, MENU_SET_BUDGET],
-    ],
-    resize_keyboard=True,
-)
+
+def _last_menu_row(chat_id: int) -> list:
+    # Пока у чата ещё нет личного бюджета — показываем кнопку его задать,
+    # после этого на её месте показываем "Команды", сам ввод остаётся
+    # доступен через /mybudget.
+    if get_personal_budget(chat_id):
+        return [MENU_BUDGET, MENU_COMMANDS]
+    return [MENU_BUDGET, MENU_SET_BUDGET]
+
+
+def _main_menu_keyboard(chat_id: int) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [MENU_TODAY, MENU_SUMMARY],
+            [MENU_CATEGORIES, MENU_SHOPPING],
+            _last_menu_row(chat_id),
+        ],
+        resize_keyboard=True,
+        # Без этого Telegram прячет кастомную клавиатуру, как только у
+        # пользователя открывается обычная клавиатура телефона (например, для
+        # голосового ввода) — отсюда ощущение, что меню "постоянно пропадает".
+        is_persistent=True,
+    )
+
+
+# Переключатель: клавиатура с быстрыми командами временно отключена (переходим
+# на ИИ-агента с обычным текстом), но код не удалён — верни True, чтобы вернуть
+# её обратно.
+SHOW_MENU_KEYBOARD = True
+
+
+def menu_keyboard(chat_id: int):
+    """Разметка клавиатуры для reply_markup: обычное меню, если оно включено
+    (SHOW_MENU_KEYBOARD), иначе явный ReplyKeyboardRemove(), чтобы убрать с
+    экрана уже показанную ранее клавиатуру."""
+    return _main_menu_keyboard(chat_id) if SHOW_MENU_KEYBOARD else ReplyKeyboardRemove()
+
 
 # Кнопка "Убрать выполненное" — инлайн-кнопка под списком покупок (не
 # ломает главное меню-клавиатуру), появляется только если есть вычёркнутые
@@ -497,7 +542,7 @@ CATEGORY_KEYWORDS = {
     ],
     "Дом": [
         "домофон", "мышеловк", "файл-карман", "канцеляр", "ремонт",
-        "сантех", "лампочк", "батарейк",
+        "сантех", "лампочк", "батарейк", "бытхим", "хозтовар",
     ],
     "Здоровье": [
         "стрепсилс", "аптек", "лекарств", "витамин", "таблетк", "врач",
@@ -527,6 +572,78 @@ def guess_category_locally(description: str):
         if any(kw in text for kw in keywords):
             return category
     return None
+
+
+# Дополнение к CATEGORY_KEYWORDS: там хранятся обрезанные "корни" слов для
+# поиска подстрокой (например "круп", а не "крупа") — для сверки на похожесть
+# нужны полные слова, иначе "группа" сравнивается с обрубком "круп", а не с
+# "крупа", и сходство недооценивается.
+CANONICAL_ITEM_WORDS = frozenset([
+    "крупа", "хлеб", "вода", "молоко", "яйца", "сыр", "колбаса", "огурцы",
+    "помидоры", "лук", "перец", "лепёшка", "лепешка", "фасоль", "тыква",
+    "мандарины", "лимон", "бананы", "крылья", "ножки", "грудка", "кабачки",
+    "морковка", "форель", "овощи", "водка", "пиво", "вино", "печень",
+    "пакеты", "конфеты", "мясо", "рис", "сахар", "соль", "масло", "яблоки",
+    "виноград", "творог", "сметана", "йогурт", "жвачка", "картошка",
+    "картофель", "бытхимия", "хозтовары", "домофон", "мышеловка",
+    "канцелярия", "ремонт", "сантехника", "лампочка", "батарейки", "кофе",
+    "латте", "кафе", "столовая", "ресторан", "сендвич", "пирожное",
+    "тарталетка", "капучино", "обед", "ужин", "завтрак", "щербет", "такси",
+    "проезд", "автобус", "метро", "бензин", "заправка", "аптека",
+    "лекарства", "витамины", "таблетки", "стрижка", "маникюр", "одежда",
+    "обувь", "косметика", "требуха", "собака", "корм", "поводок",
+    "ошейник", "связь", "интернет", "тариф",
+])
+
+
+def get_known_description_words() -> frozenset:
+    """Самообучающийся словарь правдоподобных слов для трат: канонические
+    слова из категорий + реально использовавшиеся раньше описания трат.
+    Используется не как запрет, а как подсказка/автокоррекция для типичных
+    искажений голосового распознавания."""
+    conn = get_conn()
+    rows = conn.execute("SELECT DISTINCT description FROM expenses").fetchall()
+    conn.close()
+    words = set(CANONICAL_ITEM_WORDS)
+    for r in rows:
+        for w in re.findall(r"[а-яёa-z]+", r["description"].lower()):
+            if len(w) >= 3:
+                words.add(w)
+    return frozenset(words)
+
+
+def correct_suspicious_word(word: str):
+    """Проверяет одно слово (без уточняющего слова рядом) на похожесть на
+    словарь уже встречавшихся трат. Возвращает (слово, статус):
+    статус True — слово заменено на похожее из словаря (вероятное искажение
+    голосового распознавания, например "группа" -> "крупа"); статус False —
+    слово и так знакомое, менять не нужно; статус None — слово незнакомое и
+    ни на что похожее не найдено (ничего не выдумываем, но предупреждаем)."""
+    vocab = get_known_description_words()
+    lw = word.lower()
+    if lw in vocab:
+        return word, False
+    matches = difflib.get_close_matches(lw, vocab, n=1, cutoff=0.72)
+    if matches:
+        return matches[0], True
+    return word, None
+
+
+def review_single_word_description(description: str):
+    """Для описаний без уточняющего слова (ровно одно слово) проверяет его
+    по словарю и, если похоже на искажение распознавания, исправляет —
+    "в покупках не может быть «группы» без уточнения" и т.п. Возвращает
+    (итоговое_описание, заметка_для_пользователя_или_None)."""
+    words = description.split()
+    if len(words) != 1:
+        return description, None
+    original = words[0]
+    corrected, status = correct_suspicious_word(original)
+    if status is True:
+        return corrected, f"«{original}» распознано как «{corrected}»"
+    if status is None:
+        return description, f"не уверен(а) в слове «{original}», проверьте"
+    return description, None
 
 
 CATEGORY_SCHEMA = genai_types.Schema(
@@ -828,6 +945,25 @@ def init_db():
         )"""
     )
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS period_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            period_start TEXT NOT NULL,
+            period_end TEXT NOT NULL,
+            shared_budget_total REAL NOT NULL,
+            shared_spent REAL NOT NULL,
+            shared_remaining REAL NOT NULL,
+            details TEXT NOT NULL,
+            logged_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS period_watch_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            logged_start TEXT,
+            warned_start TEXT
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS categories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE
@@ -835,6 +971,26 @@ def init_db():
     )
     for name in CATEGORIES:
         conn.execute("INSERT OR IGNORE INTO categories (name) VALUES (?)", (name,))
+
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS budget_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            display_name TEXT,
+            change_amount REAL NOT NULL,
+            new_amount REAL NOT NULL,
+            reason TEXT NOT NULL,
+            counterparty_chat_id INTEGER,
+            counterparty_name TEXT,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS agent_runtime_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL
+        )"""
+    )
 
     conn.execute(
         """CREATE TABLE IF NOT EXISTS category_cache (
@@ -849,6 +1005,15 @@ def init_db():
             done INTEGER NOT NULL DEFAULT 0,
             added_by TEXT,
             created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS expense_message_map (
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            expense_ids TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (chat_id, message_id)
         )"""
     )
 
@@ -867,6 +1032,14 @@ def init_db():
                 (row["amount"], row["start_date"]),
             )
         conn.execute("DROP TABLE budgets")
+
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS period_starts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_date TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        )"""
+    )
 
     expense_cols = {r["name"] for r in conn.execute("PRAGMA table_info(expenses)")}
     if "added_by" not in expense_cols:
@@ -916,27 +1089,6 @@ def get_access_status(chat_id: int):
     return row["status"] if row else None
 
 
-def create_access_request(chat_id: int, username: str, full_name: str):
-    conn = get_conn()
-    conn.execute(
-        """INSERT INTO access_requests (chat_id, status, username, full_name, requested_at)
-           VALUES (?, 'pending', ?, ?, ?)""",
-        (chat_id, username, full_name, datetime.now().isoformat()),
-    )
-    conn.commit()
-    conn.close()
-
-
-def set_access_status(chat_id: int, status: str):
-    conn = get_conn()
-    conn.execute(
-        "UPDATE access_requests SET status = ?, decided_at = ? WHERE chat_id = ?",
-        (status, datetime.now().isoformat(), chat_id),
-    )
-    conn.commit()
-    conn.close()
-
-
 def grant_access_via_invite(chat_id: int, username: str, full_name: str):
     """Доступ по приглашению — сразу approved, без ожидания админа."""
     conn = get_conn()
@@ -953,13 +1105,33 @@ def grant_access_via_invite(chat_id: int, username: str, full_name: str):
     conn.close()
 
 
-def list_pending_requests():
+def list_approved_members():
     conn = get_conn()
     rows = conn.execute(
-        "SELECT * FROM access_requests WHERE status = 'pending' ORDER BY requested_at"
+        "SELECT chat_id, username, full_name FROM access_requests "
+        "WHERE status = 'approved' ORDER BY decided_at"
     ).fetchall()
     conn.close()
     return rows
+
+
+def revoke_access(chat_id: int) -> bool:
+    """Отзывает доступ приглашённого участника — удаляет его запись, как
+    будто он никогда не переходил по ссылке, и его личный бюджет (он больше
+    не часть семьи, его лимит не должен входить в общую сумму и попадаться в
+    /allbudgets). Траты, которые он уже добавил, не трогаем — это общая
+    история семейного бюджета (см. CLAUDE.md). Чтобы попасть в бота снова,
+    понадобится новая ссылка-приглашение."""
+    conn = get_conn()
+    cur = conn.execute(
+        "DELETE FROM access_requests WHERE chat_id = ? AND status = 'approved'",
+        (chat_id,),
+    )
+    conn.execute("DELETE FROM personal_budget WHERE chat_id = ?", (chat_id,))
+    conn.commit()
+    removed = cur.rowcount > 0
+    conn.close()
+    return removed
 
 
 def get_broadcast_chat_ids() -> list:
@@ -986,6 +1158,15 @@ async def broadcast_message(text: str, reply_markup=None, parse_mode=None):
             )
         except Exception:
             logger.exception("Не удалось отправить рассылку в чат %s", chat_id)
+
+
+async def notify_chat(chat_id: int, text: str):
+    if telegram_bot is None:
+        return
+    try:
+        await telegram_bot.send_message(chat_id, text)
+    except Exception:
+        logger.exception("Не удалось отправить уведомление в чат %s", chat_id)
 
 
 async def notify_if_shopping_list_cleared():
@@ -1024,6 +1205,16 @@ def get_base_currency() -> str:
     return row["base"] if row else "KGS"
 
 
+CURRENCY_NAMES = {"KGS": "сом", "RUB": "рублей", "USD": "долларов"}
+
+
+def get_currency_name() -> str:
+    """Человекочитаемое название настроенной валюты для текстовых ответов —
+    например, для ИИ-агента, чтобы он не выдумывал валюту сам (см. get_base_currency())."""
+    code = get_base_currency()
+    return CURRENCY_NAMES.get(code, code)
+
+
 def set_base_currency(code: str):
     conn = get_conn()
     conn.execute(
@@ -1035,11 +1226,11 @@ def set_base_currency(code: str):
     conn.close()
 
 
-def current_period_start() -> str:
-    """Дата начала текущего отчётного периода: ближайшее (в прошлом или
-    сегодня) число месяца, заданное как день начала периода."""
+def _natural_period_start(now: datetime = None) -> str:
+    """Дата начала периода по формуле "день месяца", без учёта ручной
+    поправки (override)."""
     day = get_period_day()
-    now = datetime.now()
+    now = now or datetime.now()
 
     def clamp_day(year: int, month: int) -> int:
         return min(day, calendar.monthrange(year, month)[1])
@@ -1052,8 +1243,302 @@ def current_period_start() -> str:
     return candidate.isoformat()
 
 
+def register_period_start(start_date: str):
+    """Фиксирует фактическую дату начала отчётного периода в реестре.
+
+    Это авторитетный источник границы периода — в отличие от формулы
+    "день месяца", она не меняет задним числом смысл уже идущего периода,
+    если позже поменять настройку дня. Можно регистрировать дату и
+    заранее (например, следующую границу), она просто не будет действовать,
+    пока не наступит."""
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR IGNORE INTO period_starts (start_date, created_at) VALUES (?, ?)",
+        (start_date, datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    logger.info("Зарегистрировано начало отчётного периода: %s", start_date)
+
+
+def get_latest_period_start():
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT start_date FROM period_starts WHERE start_date <= ? ORDER BY start_date DESC LIMIT 1",
+        (datetime.now().isoformat(),),
+    ).fetchone()
+    conn.close()
+    return row["start_date"] if row else None
+
+
+def get_next_registered_period_start():
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT start_date FROM period_starts WHERE start_date > ? ORDER BY start_date ASC LIMIT 1",
+        (datetime.now().isoformat(),),
+    ).fetchone()
+    conn.close()
+    return row["start_date"] if row else None
+
+
+def current_period_start() -> str:
+    """Дата начала текущего отчётного периода — берётся из реестра
+    зарегистрированных начал (авторитетный источник). Формула "день
+    месяца" используется только как запасной вариант для самого первого
+    запуска, пока в реестре ещё ничего нет."""
+    latest = get_latest_period_start()
+    return latest if latest else _natural_period_start()
+
+
+def next_period_start() -> str:
+    """Дата начала СЛЕДУЮЩЕГО отчётного периода. Если она уже явно
+    зарегистрирована заранее — берём её; иначе прикидываем по формуле
+    "день месяца" от текущей границы (1-е число следующего месяца и т.п.)."""
+    registered = get_next_registered_period_start()
+    if registered:
+        return registered
+    day = get_period_day()
+    cur = datetime.fromisoformat(current_period_start())
+    month = cur.month + 1 if cur.month < 12 else 1
+    year = cur.year + 1 if cur.month == 12 else cur.year
+    clamp = min(day, calendar.monthrange(year, month)[1])
+    return datetime(year, month, clamp).isoformat()
+
+
+def get_period_watch_state():
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT logged_start, warned_start FROM period_watch_state WHERE id = 1"
+    ).fetchone()
+    conn.close()
+    if not row:
+        return {"logged_start": None, "warned_start": None}
+    return {"logged_start": row["logged_start"], "warned_start": row["warned_start"]}
+
+
+def set_period_watch_state(logged_start: str, warned_start: str):
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO period_watch_state (id, logged_start, warned_start)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+               logged_start=excluded.logged_start, warned_start=excluded.warned_start""",
+        (logged_start, warned_start),
+    )
+    conn.commit()
+    conn.close()
+
+
+def log_period_close(period_start: str, period_end: str):
+    """Фиксирует в period_history итоговое состояние отчётного периода,
+    который только что закончился (от period_start до period_end,
+    не включительно)."""
+    shared_total = get_shared_budget_total()
+    shared_spent = get_spent_since(period_start, period_end)
+    per_person = []
+    for r in get_all_personal_budgets():
+        spent = get_spent_since_by_chat(r["chat_id"], period_start, period_end)
+        per_person.append(
+            {
+                "display_name": r["display_name"] or str(r["chat_id"]),
+                "budget": r["amount"],
+                "spent": spent,
+                "remaining": r["amount"] - spent,
+            }
+        )
+    details = json.dumps(per_person, ensure_ascii=False)
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO period_history
+               (period_start, period_end, shared_budget_total, shared_spent,
+                shared_remaining, details, logged_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            period_start,
+            period_end,
+            shared_total,
+            shared_spent,
+            shared_total - shared_spent,
+            details,
+            datetime.now().isoformat(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+    logger.info(
+        "Закрыт отчётный период %s — %s: бюджет=%s, потрачено=%s, остаток=%s, по людям=%s",
+        period_start[:10],
+        period_end[:10],
+        shared_total,
+        shared_spent,
+        shared_total - shared_spent,
+        per_person,
+    )
+    return {
+        "shared_total": shared_total,
+        "shared_spent": shared_spent,
+        "shared_remaining": shared_total - shared_spent,
+        "per_person": per_person,
+    }
+
+
+async def notify_period_started(closed_summary: dict, new_period_start: str):
+    date_label = datetime.fromisoformat(new_period_start).strftime("%d.%m.%Y")
+    lines = [f"🆕 Начался новый отчётный период (с {date_label})."]
+    lines.append(
+        f"\nИтоги прошлого периода — общий остаток: "
+        f"{closed_summary['shared_remaining']:g} сом."
+    )
+    for p in closed_summary["per_person"]:
+        lines.append(f"— {p['display_name']}: остаток был {p['remaining']:g} сом")
+    lines.append(
+        "\nЛичные бюджеты обнулены — задайте свой остаток заново "
+        "(/mybudget или в мини-аппе), иначе любая трата сразу уйдёт в минус."
+    )
+    await broadcast_message("\n".join(lines))
+
+
+def reset_all_personal_budgets():
+    """Обнуляет личные бюджеты всех — вызывается при старте нового отчётного
+    периода: каждый должен заново указать свой реальный остаток на начало
+    периода, а не наследовать цифру из прошлого периода."""
+    previous_rows = get_all_personal_budgets()
+    conn = get_conn()
+    conn.execute("UPDATE personal_budget SET amount = 0")
+    conn.commit()
+    conn.close()
+    for r in previous_rows:
+        if r["amount"]:
+            log_budget_change(r["chat_id"], r["display_name"], -r["amount"], 0.0, "period_reset")
+    logger.info("Личные бюджеты обнулены в начале нового отчётного периода")
+
+
+async def warn_period_ending(next_start: str, days_left: int):
+    date_label = datetime.fromisoformat(next_start).strftime("%d.%m")
+    period_start = current_period_start()
+    lines = [f"⏳ Через {days_left} дн. ({date_label}) начнётся новый отчётный период."]
+    shared_total = get_shared_budget_total()
+    shared_spent = get_spent_since(period_start)
+    lines.append(f"Общий остаток сейчас: {shared_total - shared_spent:g} сом.")
+    for r in get_all_personal_budgets():
+        spent = get_spent_since_by_chat(r["chat_id"], period_start)
+        name = r["display_name"] or str(r["chat_id"])
+        lines.append(f"— {name}: остаток {r['amount'] - spent:g} сом")
+    lines.append(
+        "\nВ новом периоде личные бюджеты будут нулевыми, пока вы заново "
+        "не зададите свой остаток (/mybudget или в мини-аппе) — без этого "
+        "любая трата сразу уйдёт в минус."
+    )
+    await broadcast_message("\n".join(lines))
+
+
+async def check_period_transition():
+    """Вызывается периодически: фиксирует закрытие прошедшего периода в
+    лог, обнуляет личные бюджеты для нового периода и один раз
+    предупреждает о скором начале нового."""
+    state = get_period_watch_state()
+    period_start = current_period_start()
+    nxt = next_period_start()
+    days_left = (datetime.fromisoformat(nxt) - datetime.now()).total_seconds() / 86400
+
+    if state["logged_start"] != period_start:
+        if state["logged_start"] is not None:
+            closed_summary = log_period_close(state["logged_start"], period_start)
+            reset_all_personal_budgets()
+            await notify_period_started(closed_summary, period_start)
+            # Сразу регистрируем следующую границу (1-е число следующего
+            # месяца), чтобы цепочка периодов продолжалась автоматически,
+            # без ручного вмешательства каждый месяц.
+            day = get_period_day()
+            cur = datetime.fromisoformat(period_start)
+            month = cur.month + 1 if cur.month < 12 else 1
+            year = cur.year + 1 if cur.month == 12 else cur.year
+            clamp = min(day, calendar.monthrange(year, month)[1])
+            register_period_start(datetime(year, month, clamp).isoformat())
+        set_period_watch_state(period_start, None)
+        state = {"logged_start": period_start, "warned_start": None}
+
+    if state["warned_start"] != period_start and 0 <= days_left <= 3:
+        await warn_period_ending(nxt, max(1, round(days_left)))
+        set_period_watch_state(period_start, period_start)
+
+
+async def period_watcher_loop():
+    while True:
+        try:
+            await check_period_transition()
+        except Exception:
+            logger.exception("Ошибка в period_watcher_loop")
+        await asyncio.sleep(6 * 3600)
+
+
+def log_budget_change(
+    chat_id: int,
+    display_name_: str,
+    change_amount: float,
+    new_amount: float,
+    reason: str,
+    counterparty_chat_id: int = None,
+    counterparty_name: str = None,
+):
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO budget_history
+           (chat_id, display_name, change_amount, new_amount, reason,
+            counterparty_chat_id, counterparty_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            chat_id, display_name_, change_amount, new_amount, reason,
+            counterparty_chat_id, counterparty_name, datetime.now().isoformat(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_budget_history(chat_id: int = None, limit: int = 20) -> list:
+    conn = get_conn()
+    if chat_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM budget_history WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM budget_history ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    conn.close()
+    return rows
+
+
+def is_agent_runtime_enabled() -> bool:
+    """Рантайм-переключатель ИИ-агента (таблица agent_runtime_state) —
+    в отличие от AGENT_MODE_ENABLED/AGENT_MODE_CHAT_IDS, не требует
+    перезапуска процесса: читается заново на каждое сообщение, поэтому
+    /agent_off действует мгновенно и откатывает всех на старую (regex)
+    логику, если с агентом что-то не так."""
+    conn = get_conn()
+    row = conn.execute("SELECT enabled FROM agent_runtime_state WHERE id = 1").fetchone()
+    conn.close()
+    if row is None:
+        return True
+    return bool(row["enabled"])
+
+
+def set_agent_runtime_enabled(enabled: bool):
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO agent_runtime_state (id, enabled) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled",
+        (1 if enabled else 0,),
+    )
+    conn.commit()
+    conn.close()
+
+
 def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
     previous = get_personal_budget(chat_id)
+    previous_amount = previous["amount"] if previous else 0.0
     conn = get_conn()
     conn.execute(
         """INSERT INTO personal_budget (chat_id, amount, start_date, display_name)
@@ -1064,6 +1549,10 @@ def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
     )
     conn.commit()
     conn.close()
+    log_budget_change(
+        chat_id, display_name_, amount - previous_amount, amount,
+        "set" if previous is None else "adjust",
+    )
     logger.info(
         "Изменение личного бюджета: chat_id=%s, кто=%s, было=%s, стало=%s",
         chat_id,
@@ -1076,7 +1565,7 @@ def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
 def get_personal_budget(chat_id: int):
     conn = get_conn()
     row = conn.execute(
-        "SELECT amount, display_name FROM personal_budget WHERE chat_id = ?",
+        "SELECT amount, display_name, start_date FROM personal_budget WHERE chat_id = ?",
         (chat_id,),
     ).fetchone()
     conn.close()
@@ -1107,9 +1596,59 @@ def resolve_budget_amount(chat_id: int, raw: str):
         current = get_personal_budget(chat_id)
         if not current:
             return None, "Личный бюджет ещё не задан — сначала укажите точную сумму, без + или -."
+        if current["start_date"] < current_period_start():
+            return None, (
+                "В этом отчётном периоде вы ещё не задавали личный бюджет "
+                "(он обнулён после начала нового периода) — сначала укажите "
+                "точную сумму, без + или -."
+            )
         return current["amount"] + value, None
 
     return value, None
+
+
+def transfer_personal_budget(from_chat_id: int, to_chat_id: int, amount: float):
+    """Переводит amount (в сомах) из личного бюджета from_chat_id в личный
+    бюджет to_chat_id. Общий семейный бюджет (сумма всех личных) не
+    меняется — деньги просто перекладываются между людьми.
+
+    Возвращает (ok, error)."""
+    if amount <= 0:
+        return False, "Сумма должна быть больше нуля"
+    if from_chat_id == to_chat_id:
+        return False, "Нельзя перевести самому себе"
+    sender = get_personal_budget(from_chat_id)
+    if not sender:
+        return False, "У вас не задан личный бюджет"
+    if sender["amount"] < amount:
+        return False, "Недостаточно средств в личном бюджете"
+    receiver = get_personal_budget(to_chat_id)
+    if not receiver:
+        return False, "У получателя не задан личный бюджет"
+
+    conn = get_conn()
+    conn.execute(
+        "UPDATE personal_budget SET amount = amount - ? WHERE chat_id = ?",
+        (amount, from_chat_id),
+    )
+    conn.execute(
+        "UPDATE personal_budget SET amount = amount + ? WHERE chat_id = ?",
+        (amount, to_chat_id),
+    )
+    conn.commit()
+    conn.close()
+    log_budget_change(
+        from_chat_id, sender["display_name"], -amount, sender["amount"] - amount,
+        "transfer_out", to_chat_id, receiver["display_name"],
+    )
+    log_budget_change(
+        to_chat_id, receiver["display_name"], amount, receiver["amount"] + amount,
+        "transfer_in", from_chat_id, sender["display_name"],
+    )
+    logger.info(
+        "Перевод личного бюджета: %s -> %s, сумма=%s", from_chat_id, to_chat_id, amount
+    )
+    return True, None
 
 
 def get_all_personal_budgets():
@@ -1147,13 +1686,141 @@ def get_categories() -> list:
 def add_expense(chat_id: int, added_by: str, amount: float, description: str, category: str = None):
     category_id = get_or_create_category_id(category) if category else None
     conn = get_conn()
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO expenses (chat_id, added_by, amount, description, created_at, category_id) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (chat_id, added_by, amount, description, datetime.now().isoformat(), category_id),
     )
     conn.commit()
+    new_id = cur.lastrowid
     conn.close()
+    return new_id
+
+
+def save_expense_message_map(chat_id: int, message_id: int, expense_ids: list):
+    """Запоминает, какие id трат описывает конкретное сообщение бота —
+    чтобы ответ пользователя ("удали", "исправь на ...") на это сообщение
+    можно было применить к нужным записям, а не угадывать."""
+    if not expense_ids:
+        return
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO expense_message_map (chat_id, message_id, expense_ids, created_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(chat_id, message_id) DO UPDATE SET expense_ids=excluded.expense_ids""",
+        (chat_id, message_id, json.dumps(expense_ids), datetime.now().isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_expense_ids_for_message(chat_id: int, message_id: int):
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT expense_ids FROM expense_message_map WHERE chat_id = ? AND message_id = ?",
+        (chat_id, message_id),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    return json.loads(row["expense_ids"])
+
+
+def get_expenses_by_ids(expense_ids: list):
+    if not expense_ids:
+        return []
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    rows = conn.execute(
+        f"SELECT e.id, e.amount, e.description, e.added_by, e.created_at, c.name AS category "
+        f"FROM expenses e LEFT JOIN categories c ON e.category_id = c.id "
+        f"WHERE e.id IN ({placeholders})",
+        expense_ids,
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def delete_expenses_by_ids(expense_ids: list):
+    if not expense_ids:
+        return
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(f"DELETE FROM expenses WHERE id IN ({placeholders})", expense_ids)
+    conn.commit()
+    conn.close()
+    logger.info("Удалены траты по ответу пользователя: id=%s", expense_ids)
+
+
+async def correct_expenses_description(expense_ids: list, new_description: str):
+    """Переписывает описание (и пересчитывает категорию) для трат — когда
+    пользователь отвечает на сообщение бота 'исправь на ...'."""
+    if not expense_ids:
+        return
+    category = await determine_category(new_description)
+    category_id = get_or_create_category_id(category)
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(
+        f"UPDATE expenses SET description = ?, category_id = ? WHERE id IN ({placeholders})",
+        [new_description, category_id] + expense_ids,
+    )
+    conn.commit()
+    conn.close()
+    logger.info(
+        "Исправлено описание трат по ответу пользователя: id=%s -> %s",
+        expense_ids,
+        new_description,
+    )
+
+
+def correct_expenses_amount(expense_ids: list, new_amount: float):
+    if not expense_ids:
+        return
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(
+        f"UPDATE expenses SET amount = ? WHERE id IN ({placeholders})",
+        [new_amount] + expense_ids,
+    )
+    conn.commit()
+    conn.close()
+    logger.info("Исправлена сумма трат по ответу пользователя: id=%s -> %s", expense_ids, new_amount)
+
+
+def resolve_category_name(raw: str):
+    """Сопоставляет введённое пользователем название категории ('исправь
+    категорию на продукты') с одной из CATEGORIES — без учёта регистра и с
+    допуском на небольшую опечатку. Возвращает None, если ни одна категория
+    не похожа достаточно сильно (тогда НЕ угадываем)."""
+    low = raw.strip().lower()
+    for c in CATEGORIES:
+        if c.lower() == low:
+            return c
+    lowered = [c.lower() for c in CATEGORIES]
+    matches = difflib.get_close_matches(low, lowered, n=1, cutoff=0.72)
+    if matches:
+        return CATEGORIES[lowered.index(matches[0])]
+    return None
+
+
+def correct_expenses_category(expense_ids: list, category_name: str):
+    if not expense_ids:
+        return
+    category_id = get_or_create_category_id(category_name)
+    conn = get_conn()
+    placeholders = ",".join("?" for _ in expense_ids)
+    conn.execute(
+        f"UPDATE expenses SET category_id = ? WHERE id IN ({placeholders})",
+        [category_id] + expense_ids,
+    )
+    conn.commit()
+    conn.close()
+    logger.info(
+        "Исправлена категория трат по ответу пользователя: id=%s -> %s",
+        expense_ids,
+        category_name,
+    )
 
 
 def get_expenses(since: str = None, until: str = None):
@@ -1372,23 +2039,37 @@ async def delete_shopping_items_by_names(names: list) -> list:
     return deleted
 
 
-def get_spent_since(since: str) -> float:
+def get_spent_since(since: str, until: str = None) -> float:
     conn = get_conn()
-    row = conn.execute(
-        "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE created_at >= ?",
-        (since,),
-    ).fetchone()
+    if until:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
+            "WHERE created_at >= ? AND created_at < ?",
+            (since, until),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE created_at >= ?",
+            (since,),
+        ).fetchone()
     conn.close()
     return row["total"]
 
 
-def get_spent_since_by_chat(chat_id: int, since: str) -> float:
+def get_spent_since_by_chat(chat_id: int, since: str, until: str = None) -> float:
     conn = get_conn()
-    row = conn.execute(
-        "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
-        "WHERE chat_id = ? AND created_at >= ?",
-        (chat_id, since),
-    ).fetchone()
+    if until:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
+            "WHERE chat_id = ? AND created_at >= ? AND created_at < ?",
+            (chat_id, since, until),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses "
+            "WHERE chat_id = ? AND created_at >= ?",
+            (chat_id, since),
+        ).fetchone()
     conn.close()
     return row["total"]
 
@@ -1469,16 +2150,14 @@ def check_invite_code(code: str) -> bool:
     return bool(row and row["invite_code"] and row["invite_code"] == code)
 
 
+def invalidate_invite_code():
+    """Деактивирует текущую ссылку-приглашение после того, как кто-то по ней
+    уже присоединился — она одноразовая. Новую выдаёт /invite."""
+    conn = get_conn()
+    conn.execute("UPDATE bot_settings SET invite_code = NULL WHERE id = 1")
+    conn.commit()
+    conn.close()
 
-def access_request_keyboard(chat_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✅ Одобрить", callback_data=f"approve:{chat_id}"),
-                InlineKeyboardButton("❌ Отклонить", callback_data=f"deny:{chat_id}"),
-            ]
-        ]
-    )
 
 
 ADMIN_CONTACT = "@aleksandr_kai"
@@ -1519,101 +2198,127 @@ async def handle_want_own_bot(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def ensure_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Проверяет, разрешён ли чату доступ к боту.
 
-    Если нет — сама обрабатывает сценарий (сообщает текущий статус заявки
-    либо показывает рекламную листовку незнакомому пользователю) и
-    возвращает False, чтобы вызывающий хендлер прервал обработку. Заявку на
-    доступ к этому конкретному боту создаёт только команда /join — тут это
-    не делается автоматически.
+    Доступ выдаётся только по инвайт-ссылке (/invite); если его нет — просто
+    показывает рекламную листовку незнакомому пользователю и возвращает
+    False, чтобы вызывающий хендлер прервал обработку.
     """
     chat_id = update.effective_chat.id
     if is_admin(chat_id):
         return True
 
-    status = get_access_status(chat_id)
-    if status == "approved":
+    if get_access_status(chat_id) == "approved":
         return True
-    if status == "pending":
-        await update.effective_message.reply_text(
-            "Ваша заявка на доступ ещё не одобрена администратором. Ожидайте решения."
-        )
-        return False
-    if status == "denied":
-        await update.effective_message.reply_text(
-            "Доступ к этому боту отклонён администратором."
-        )
-        return False
 
     await update.effective_message.reply_text(FLYER_TEXT, reply_markup=FLYER_KEYBOARD)
     return False
 
 
-async def join_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Скрытая команда — отправляет заявку на доступ к этому боту. Не
-    зарегистрирована в меню и не упоминается в листовке."""
-    chat_id = update.effective_chat.id
-    if is_admin(chat_id):
-        await update.message.reply_text("Вы администратор — доступ уже есть.")
+async def agent_off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Аварийный откат: мгновенно выключает ИИ-агента для всех чатов и
+    возвращает всех на старую (regex) логику — без перезапуска процесса.
+    Использовать, если агент начал искажать данные."""
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
         return
-
-    status = get_access_status(chat_id)
-    if status == "approved":
-        await update.message.reply_text("У вас уже есть доступ.")
-        return
-    if status == "pending":
-        await update.message.reply_text("Заявка уже отправлена, ожидайте решения.")
-        return
-    if status == "denied":
-        await update.message.reply_text("Ваша заявка ранее была отклонена администратором.")
-        return
-
-    user = update.effective_user
-    create_access_request(chat_id, user.username, user.first_name)
+    set_agent_runtime_enabled(False)
     await update.message.reply_text(
-        "Заявка на доступ отправлена администратору. Как только её одобрят, "
-        "вы сможете пользоваться ботом."
+        "ИИ-агент выключен для всех чатов. Бот работает по старой логике. "
+        "Включить обратно — /agent_on."
     )
-    if ADMIN_CHAT_ID:
-        who = display_name(user)
-        try:
-            await context.bot.send_message(
-                ADMIN_CHAT_ID,
-                f"Новый запрос на доступ к боту от {who} (id {chat_id}).",
-                reply_markup=access_request_keyboard(chat_id),
-            )
-        except Exception:
-            logger.exception("Не удалось уведомить администратора о заявке")
 
 
-async def handle_access_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not is_admin(update.effective_user.id):
-        await query.answer("Только администратор может это делать.", show_alert=True)
+async def agent_on_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отменяет /agent_off. Агент реально заработает только если также
+    включены AGENT_MODE_ENABLED/AGENT_MODE_CHAT_IDS в .env."""
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
         return
-
-    action, chat_id_str = query.data.split(":")
-    target_chat_id = int(chat_id_str)
-
-    if action == "approve":
-        set_access_status(target_chat_id, "approved")
-        await query.edit_message_text(f"✅ Доступ одобрен для {target_chat_id}.")
-        notify_text = "Ваша заявка одобрена! Можно пользоваться ботом — отправьте /start."
+    set_agent_runtime_enabled(True)
+    if AGENT_MODE_ENABLED:
+        await update.message.reply_text("ИИ-агент снова включён.")
     else:
-        set_access_status(target_chat_id, "denied")
-        await query.edit_message_text(f"❌ Доступ отклонён для {target_chat_id}.")
-        notify_text = "Ваша заявка на доступ отклонена администратором."
+        await update.message.reply_text(
+            "Рантайм-флаг снят, но AGENT_MODE_ENABLED в .env выключен — "
+            "агент всё ещё не будет работать, пока не включить его там."
+        )
 
-    try:
-        await context.bot.send_message(target_chat_id, notify_text)
-    except Exception:
-        logger.exception("Не удалось уведомить пользователя о решении по заявке")
 
-    await query.answer()
+async def agent_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
+        return
+    runtime = is_agent_runtime_enabled()
+    chat_ids = ", ".join(str(c) for c in sorted(AGENT_MODE_CHAT_IDS)) or "все чаты"
+    await update.message.reply_text(
+        "AGENT_MODE_ENABLED (.env): " + ("да" if AGENT_MODE_ENABLED else "нет") + "\n"
+        "Рантайм-флаг (/agent_off, /agent_on): " + ("включён" if runtime else "выключен") + "\n"
+        "Chat ID с доступом: " + chat_ids
+    )
+
+
+MINIAPP_SERVICES = ("money-control-webapp.service", "money-control-webapp-tunnel.service")
+
+
+async def restart_miniapp_services() -> dict:
+    """Перезапускает backend и Cloudflare-туннель Mini App. Бот работает на
+    той же машине, что и systemd user-сервисы, поэтому можно управлять ими
+    напрямую через systemctl --user, без ssh.
+
+    Лечит типичную причину «Mini App недоступен»: quick-туннель Cloudflare
+    протухает ('Unauthorized: Tunnel not found' в логе), сам процесс при
+    этом жив, поэтому systemd (Restart=on-failure) его не перезапускает —
+    нужен явный restart. tunnel_watch.sh сам подхватит новый адрес туннеля
+    в .env и перезапустит money-control-bot — здесь это делать не нужно."""
+    proc = await asyncio.create_subprocess_exec(
+        "systemctl", "--user", "restart", *MINIAPP_SERVICES,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        return {"ok": False, "error": stderr.decode(errors="replace")[:500]}
+
+    await asyncio.sleep(6)
+
+    status_proc = await asyncio.create_subprocess_exec(
+        "systemctl", "--user", "is-active", *MINIAPP_SERVICES,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await status_proc.communicate()
+    statuses = stdout.decode().split()
+    webapp_status = statuses[0] if len(statuses) > 0 else "?"
+    tunnel_status = statuses[1] if len(statuses) > 1 else "?"
+    return {
+        "ok": webapp_status == "active" and tunnel_status == "active",
+        "webapp_status": webapp_status,
+        "tunnel_status": tunnel_status,
+    }
+
+
+async def restart_miniapp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_chat.id):
+        await update.message.reply_text("Команда доступна только администратору.")
+        return
+    await update.message.reply_text("Перезапускаю Mini App (backend + туннель)…")
+    result = await restart_miniapp_services()
+    if "error" in result:
+        await update.message.reply_text(f"Не удалось перезапустить: {result['error']}")
+        return
+    status_line = f"backend: {result['webapp_status']}, туннель: {result['tunnel_status']}"
+    if result["ok"]:
+        await update.message.reply_text(
+            f"Готово, {status_line}. Если адрес туннеля сменился — он уже обновлён "
+            "автоматически (tunnel_watch.sh сам правит .env и перезапускает бота)."
+        )
+    else:
+        await update.message.reply_text(f"Перезапустил, но статус подозрительный: {status_line}.")
 
 
 async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Админская команда — присылает ссылку-приглашение в семью. Перешедший
-    по ней сразу получает доступ (без ручного одобрения на каждого).
-    /invite new — перевыпустить ссылку (старая перестанет работать)."""
+    """Админская команда — присылает одноразовую ссылку-приглашение в
+    семью. Перешедший по ней сразу получает доступ (без ручного одобрения),
+    после чего ссылка деактивируется сама. /invite new — перевыпустить
+    ссылку, не дожидаясь перехода (старая перестанет работать)."""
     if not is_admin(update.effective_chat.id):
         await update.message.reply_text("Команда доступна только администратору.")
         return
@@ -1629,27 +2334,58 @@ async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     link = f"https://t.me/{bot_username}?start=inv_{code}"
     await update.message.reply_text(
         f"{prefix}{link}\n\n"
-        "Перешедший по ней сразу получает доступ к боту. Чтобы ссылка "
-        "перестала работать — /invite new."
+        "Перешедший по ней сразу получает доступ к боту, после чего ссылка "
+        "одноразовая и перестаёт работать. Нужна ещё для кого-то — вызови "
+        "/invite заново."
     )
 
 
-async def pending_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def _member_remove_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🗑 Удалить из бота", callback_data=f"remove_member:{chat_id}")]]
+    )
+
+
+async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Админская команда — список приглашённых (кроме самого админа), с
+    кнопкой отзыва доступа у каждого."""
     if not is_admin(update.effective_chat.id):
         await update.message.reply_text("Команда доступна только администратору.")
         return
 
-    rows = list_pending_requests()
+    rows = list_approved_members()
     if not rows:
-        await update.message.reply_text("Нет заявок в ожидании.")
+        await update.message.reply_text("В семье пока нет приглашённых участников.")
         return
 
     for r in rows:
         who = r["full_name"] or (f"@{r['username']}" if r["username"] else str(r["chat_id"]))
         await update.message.reply_text(
-            f"{who} (id {r['chat_id']}), заявка от {r['requested_at']}",
-            reply_markup=access_request_keyboard(r["chat_id"]),
+            f"{who} (id {r['chat_id']})",
+            reply_markup=_member_remove_keyboard(r["chat_id"]),
         )
+
+
+async def handle_remove_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user.id):
+        await query.answer("Только администратор может это делать.", show_alert=True)
+        return
+
+    target_chat_id = int(query.data.split(":")[1])
+    await query.answer()
+    if revoke_access(target_chat_id):
+        await query.edit_message_text(f"🗑 Доступ отозван (id {target_chat_id}).")
+        try:
+            await context.bot.send_message(
+                target_chat_id,
+                "Администратор отозвал ваш доступ к боту. Чтобы вернуться — "
+                "понадобится новая ссылка-приглашение.",
+            )
+        except Exception:
+            logger.exception("Не удалось уведомить пользователя об отзыве доступа")
+    else:
+        await query.edit_message_text("Этот участник уже не имеет доступа.")
 
 
 HELP_TEXT = (
@@ -1693,7 +2429,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "ссылку, по которой они сразу получат доступ, без вашего "
             "подтверждения на каждого."
         )
-        await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU_KEYBOARD)
+        await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard(chat_id))
         return
 
     # Переход по инвайт-ссылке (t.me/<bot>?start=inv_<code>) — доступ сразу,
@@ -1704,17 +2440,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if check_invite_code(code):
                 user = update.effective_user
                 grant_access_via_invite(chat_id, user.username, user.first_name)
+                invalidate_invite_code()
                 await update.message.reply_text("✅ Вы присоединились по приглашению!")
             else:
                 await update.message.reply_text("Ссылка-приглашение недействительна.")
 
     if not await ensure_access(update, context):
         return
-    await update.message.reply_text(HELP_TEXT, reply_markup=MAIN_MENU_KEYBOARD)
+    await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard(chat_id))
     if is_admin(chat_id):
         await update.message.reply_text(
-            "Вы администратор. /invite — ссылка для мгновенного доступа "
-            "родным, /pending — заявки тех, кто написал боту без ссылки."
+            "Вы администратор. /invite — ссылка для мгновенного доступа родным."
         )
 
 
@@ -1758,10 +2494,40 @@ async def _cancel_budget_wait_after_timeout(chat_id: int, context: ContextTypes.
         await context.bot.send_message(
             chat_id,
             "⌛ Время на ввод суммы бюджета истекло, отменено.",
-            reply_markup=MAIN_MENU_KEYBOARD,
+            reply_markup=menu_keyboard(chat_id),
         )
     except Exception:
         logger.exception("Не удалось отправить уведомление об истечении таймаута ввода бюджета")
+
+
+ALL_COMMANDS_HELP = [
+    ("/start", "Помощь / главное меню"),
+    ("/balance", "Общий бюджет семьи"),
+    ("/mybudget", "Задать/изменить личный бюджет"),
+    ("/mybalance", "Мой личный остаток"),
+    ("/allbudgets", "Бюджеты всех участников"),
+    ("/today", "Расходы за сегодня"),
+    ("/expenses", "Расходы за текущий период"),
+    ("/summary", "Расходы по дням"),
+    ("/categories", "Итоги по категориям"),
+    ("/months", "Статистика по месяцам"),
+    ("/shopping", "Список покупок"),
+    ("/miniapp", "Открыть мини-приложение"),
+    ("/invite", "Пригласить в семью (админ)"),
+    ("/members", "Список приглашённых + отозвать доступ (админ)"),
+    ("/agent_off", "Выключить ИИ-агента (админ)"),
+    ("/agent_on", "Включить ИИ-агента (админ)"),
+    ("/agent_status", "Статус ИИ-агента (админ)"),
+    ("/restart_miniapp", "Перезапустить Mini App (админ)"),
+]
+
+
+async def commands_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_access(update, context):
+        return
+    width = max(len(cmd) for cmd, _ in ALL_COMMANDS_HELP) + 1
+    lines = [f"{html.escape(cmd):<{width}}{html.escape(desc)}" for cmd, desc in ALL_COMMANDS_HELP]
+    await update.message.reply_text(f"<pre>{chr(10).join(lines)}</pre>", parse_mode=ParseMode.HTML)
 
 
 async def mybudget(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2074,10 +2840,13 @@ async def save_candidates_and_reply(
     who: str,
     candidates: list,
     failed: list,
+    notes: list = None,
 ):
     """Сохраняет распознанные траты (с учётом лимита личного бюджета) и
     отправляет пользователю сводку. `candidates` — список (tag, amount,
-    description), `failed` — нераспознанные фрагменты текста."""
+    description), `failed` — нераспознанные фрагменты текста, `notes` —
+    замечания об автокоррекции/неуверенности в отдельных словах (см.
+    review_single_word_description) — чтобы исправление не было "тихим"."""
     period_start = current_period_start()
     personal_budget = get_personal_budget(chat_id)
     remaining = None
@@ -2104,11 +2873,17 @@ async def save_candidates_and_reply(
         *(mark_matching_shopping_items_done(description) for _, _, description in accepted)
     )
     matched_shopping_items = []
+    new_expense_ids = []
     for (tag, amount, description), category, matches in zip(accepted, categories, shopping_matches):
-        add_expense(chat_id, who, amount, description, category)
+        new_expense_ids.append(add_expense(chat_id, who, amount, description, category))
         matched_shopping_items.extend(matches)
 
-    reply_lines = [f"{tag} {fmt(a)} — {d}" for tag, a, d in accepted]
+    reply_lines = [
+        f"{tag} {fmt(a)} — {d} ({cat})"
+        for (tag, a, d), cat in zip(accepted, categories)
+    ]
+    if notes:
+        reply_lines.append("ℹ️ " + "; ".join(notes))
     if failed:
         reply_lines.append("Не распознано: " + "; ".join(failed))
     if over_budget:
@@ -2124,8 +2899,17 @@ async def save_candidates_and_reply(
     if accepted and remaining is not None:
         reply_lines.append(f"Остаток личного бюджета: {fmt(remaining)}")
 
+    if notes:
+        reply_lines.append(
+            "Если что-то распознано неверно — ответьте на это сообщение "
+            "«удали», «исправь сумму на …», «исправь название на …» или "
+            "«исправь категорию на …»."
+        )
+
     if reply_lines:
-        await update.message.reply_text("\n".join(reply_lines))
+        sent = await update.message.reply_text("\n".join(reply_lines))
+        if new_expense_ids:
+            save_expense_message_map(chat_id, sent.message_id, new_expense_ids)
 
     if matched_shopping_items:
         await notify_if_shopping_list_cleared()
@@ -2144,6 +2928,32 @@ DONE_LIST_PREFIX_RE = re.compile(
 )
 DELETE_PREFIX_RE = re.compile(
     rf"^{_FILLER}удали(?:ть)? из списка\b[\s,:;\-–—]*(.+)$", re.IGNORECASE | re.DOTALL
+)
+
+# Ответ (reply) на сообщение бота про добавленную трату — "удали"/"исправь
+# на ...": правка уже сохранённой записи, см. handle_text. Проверяются по
+# порядку: сначала конкретное поле (сумма/название/категория), и только
+# если поле не названо явно — общий вариант "исправь на ..." (угадываем по
+# содержимому: число -> сумма, иначе -> название).
+CORRECT_AMOUNT_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+сумму\s+на\s+(\d+(?:[.,]\d+)?)\s*[.!]*$",
+    re.IGNORECASE,
+)
+CORRECT_CATEGORY_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+категори[юя]\s+на\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+CORRECT_DESCRIPTION_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+(?:название|описание|товар|услугу|покупку|слово)\s+на\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+CORRECT_EXPENSE_REPLY_RE = re.compile(
+    rf"^{_FILLER}(?:исправь|поменяй|замени)\s+на\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+DELETE_EXPENSE_REPLY_RE = re.compile(
+    rf"^{_FILLER}удали(?:ть)?(?:\s+(?:это|её|эту запись|эту трату|запись|трату))?\s*[.!]*$",
+    re.IGNORECASE,
 )
 # Разделители пунктов списка: запятая, перенос строки или отдельное слово "и"
 # ("бельевую верёвку и бэйдж" — это два пункта, не один).
@@ -2249,10 +3059,15 @@ async def process_expense_text(
 
     saved = []
     failed = []
+    notes = []
     for line in text.splitlines():
         parsed = parse_expense_line(line)
         if parsed:
-            saved.append(parsed)
+            amount, description = parsed
+            description, note = review_single_word_description(description)
+            if note:
+                notes.append(note)
+            saved.append((amount, description))
         elif line.strip():
             failed.append(line.strip())
 
@@ -2264,14 +3079,153 @@ async def process_expense_text(
             pass
         ai_result = await parse_with_gemini("\n".join(failed))
         if ai_result:
-            ai_saved = ai_result
+            for amount, description in ai_result:
+                description, note = review_single_word_description(description)
+                if note:
+                    notes.append(note)
+                ai_saved.append((amount, description))
             failed = []
 
     if not saved and not ai_saved and not failed:
         return
 
     candidates = [("✅", a, d) for a, d in saved] + [("🤖", a, d) for a, d in ai_saved]
-    await save_candidates_and_reply(update, chat_id, who, candidates, failed)
+    await save_candidates_and_reply(update, chat_id, who, candidates, failed, notes)
+
+
+def build_expense_summary_lines(chat_id: int, expense_ids: list) -> list:
+    """Строки вида исходного подтверждения ('✅ 80 — лепёшки (Продукты)') по
+    уже сохранённым тратам — используется, чтобы после правки показать не
+    голый факт ("исправлено: сумма 80"), а тот же отчёт целиком, но с уже
+    исправленными данными."""
+    rows = get_expenses_by_ids(expense_ids)
+    by_id = {r["id"]: r for r in rows}
+    lines = [
+        f"✅ {fmt(by_id[eid]['amount'])} — {by_id[eid]['description']} "
+        f"({by_id[eid]['category'] or 'Другое'})"
+        for eid in expense_ids
+        if eid in by_id
+    ]
+    period_start = current_period_start()
+    personal_budget = get_personal_budget(chat_id)
+    if personal_budget:
+        remaining = personal_budget["amount"] - get_spent_since_by_chat(chat_id, period_start)
+        lines.append(f"Остаток личного бюджета: {fmt(remaining)}")
+    return lines
+
+
+async def reply_with_corrected_summary(update: Update, chat_id: int, expense_ids: list):
+    """Отправляет 'Исправлено:' + отчёт по уже исправленным тратам, и
+    запоминает это новое сообщение за теми же expense_ids — чтобы можно
+    было поправить что-то ещё, ответив уже на него."""
+    lines = ["Исправлено:"] + build_expense_summary_lines(chat_id, expense_ids)
+    sent = await update.message.reply_text("\n".join(lines))
+    save_expense_message_map(chat_id, sent.message_id, expense_ids)
+
+
+async def try_handle_expense_correction_reply(update: Update, chat_id: int, text: str) -> bool:
+    """Если сообщение — ответ (reply) на сообщение бота о добавленной трате
+    и в нём распознана команда правки/удаления, выполняет её и возвращает
+    True. Общее для текстовых и голосовых сообщений (голосовое, отправленное
+    reply'ем на подтверждение, должно восприниматься так же, см.
+    handle_voice)."""
+    reply_to = update.message.reply_to_message
+    if not (reply_to and reply_to.from_user and reply_to.from_user.is_bot):
+        return False
+    expense_ids = get_expense_ids_for_message(chat_id, reply_to.message_id)
+    if not expense_ids:
+        return False
+
+    stripped = text.strip()
+
+    m = CORRECT_AMOUNT_REPLY_RE.match(stripped)
+    if m:
+        new_amount = float(m.group(1).replace(",", "."))
+        correct_expenses_amount(expense_ids, new_amount)
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
+        return True
+
+    m = CORRECT_CATEGORY_REPLY_RE.match(stripped)
+    if m:
+        raw_category = m.group(1).strip(" .")
+        category = resolve_category_name(raw_category)
+        if not category:
+            await update.message.reply_text(
+                "Не знаю такой категории. Доступные: " + ", ".join(CATEGORIES)
+            )
+            return True
+        correct_expenses_category(expense_ids, category)
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
+        return True
+
+    m = CORRECT_DESCRIPTION_REPLY_RE.match(stripped)
+    if m:
+        new_description = m.group(1).strip(" .")
+        await correct_expenses_description(expense_ids, new_description)
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
+        return True
+
+    m = CORRECT_EXPENSE_REPLY_RE.match(stripped)
+    if m:
+        raw_value = m.group(1).strip(" .")
+        try:
+            new_amount = float(raw_value.replace(",", "."))
+        except ValueError:
+            new_amount = None
+        if new_amount is not None:
+            correct_expenses_amount(expense_ids, new_amount)
+        else:
+            await correct_expenses_description(expense_ids, raw_value)
+        await reply_with_corrected_summary(update, chat_id, expense_ids)
+        return True
+
+    if DELETE_EXPENSE_REPLY_RE.match(stripped):
+        delete_expenses_by_ids(expense_ids)
+        await update.message.reply_text("Удалено.")
+        return True
+
+    return False
+
+
+async def try_handle_with_agent(update: Update, chat_id: int, who: str, text: str) -> bool:
+    """Если для этого chat_id включён ИИ-агент — отдаёт ему сообщение целиком
+    и возвращает True. Внутри agent_core.agent_turn любые ошибки уже
+    превращены в обычный текстовый ответ, поэтому здесь это не нужно
+    подхватывать: если вернули True, сообщением больше никто не занимается
+    (иначе старая логика задвоила бы запись траты).
+
+    Пустой AGENT_MODE_CHAT_IDS означает «без ограничения по chat_id» (для
+    прод-запуска на всех). is_agent_runtime_enabled() — рантайм-кнопка
+    аварийного отката на старую логику (см. /agent_off), которая действует
+    сразу, без перезапуска процесса."""
+    if not AGENT_MODE_ENABLED:
+        return False
+    if AGENT_MODE_CHAT_IDS and chat_id not in AGENT_MODE_CHAT_IDS:
+        return False
+    if not is_agent_runtime_enabled():
+        return False
+    import shutil
+
+    import agent_core
+
+    agent_core.init_agent_db()
+    reply, image_paths, report_chunks = await agent_core.agent_turn(chat_id, who, text)
+    for path in image_paths:
+        try:
+            with open(path, "rb") as f:
+                await update.message.reply_photo(photo=f)
+        except Exception:
+            logger.exception("Не удалось отправить картинку таблицы %s", path)
+    if image_paths:
+        shutil.rmtree(os.path.dirname(image_paths[0]), ignore_errors=True)
+    for chunk in report_chunks:
+        try:
+            await update.message.reply_text(f"<pre>{chunk}</pre>", parse_mode=ParseMode.HTML)
+        except Exception:
+            logger.exception("Не удалось отправить отчёт агента")
+    if reply:
+        await update.message.reply_text(reply, reply_markup=menu_keyboard(chat_id))
+    return True
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2282,6 +3236,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     who = display_name(update.effective_user)
     text = update.message.text or ""
 
+    if await try_handle_expense_correction_reply(update, chat_id, text):
+        return
+
     menu_actions = {
         MENU_TODAY: today_expenses,
         MENU_SUMMARY: expenses_summary,
@@ -2289,6 +3246,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         MENU_SHOPPING: shopping_list_cmd,
         MENU_BUDGET: all_personal_budgets,
         MENU_SET_BUDGET: mybudget,
+        MENU_COMMANDS: commands_list_cmd,
     }
     action = menu_actions.get(text.strip())
     if action:
@@ -2298,14 +3256,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get("awaiting_personal_budget"):
         if text.strip() == CANCEL_TEXT:
             context.user_data.pop("awaiting_personal_budget", None)
-            await update.message.reply_text("Отменено.", reply_markup=MAIN_MENU_KEYBOARD)
+            await update.message.reply_text("Отменено.", reply_markup=menu_keyboard(chat_id))
             return
         amount, error = resolve_budget_amount(chat_id, text)
         if amount is not None:
             context.user_data.pop("awaiting_personal_budget", None)
             set_personal_budget(chat_id, amount, who)
             await update.message.reply_text(
-                f"Личный бюджет: {fmt(amount)}.", reply_markup=MAIN_MENU_KEYBOARD
+                f"Личный бюджет: {fmt(amount)}.", reply_markup=menu_keyboard(chat_id)
             )
             return
         # Пока не введут число или не нажмут "Отмена" — остаёмся в режиме
@@ -2316,6 +3274,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "+ или -, чтобы изменить текущий бюджет) или нажмите «Отмена».",
             reply_markup=CANCEL_KEYBOARD,
         )
+        return
+
+    if await try_handle_with_agent(update, chat_id, who, text):
         return
 
     await process_expense_text(update, context, chat_id, who, text)
@@ -2364,6 +3325,17 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    receipt_text = (
+        "[Распознано на фото чека, это не слова пользователя, а результат OCR — "
+        "обработай как список трат:]\n"
+        + "\n".join(f"- {description} — {fmt(amount)}" for amount, description in result)
+        + "\nЗапиши каждую позицию через record_expense (подбери категорию по смыслу "
+        "для каждой; если подходящей категории нет — сначала вызови create_category). "
+        "Когда всё записано, коротко подтверди результат одним сообщением."
+    )
+    if await try_handle_with_agent(update, chat_id, who, receipt_text):
+        return
+
     candidates = [("🤖", a, d) for a, d in result]
     await save_candidates_and_reply(update, chat_id, who, candidates, [])
 
@@ -2400,6 +3372,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not text:
         await update.message.reply_text("Не расслышал ничего в этом голосовом.")
+        return
+
+    if await try_handle_expense_correction_reply(update, chat_id, text):
+        return
+
+    if await try_handle_with_agent(update, chat_id, who, text):
         return
 
     await process_expense_text(update, context, chat_id, who, text)
@@ -2473,7 +3451,7 @@ async def set_admin_command_menu(bot, admin_chat_id: int):
         [
             BotCommand("start", "Помощь / главное меню"),
             BotCommand("invite", "Пригласить в семью"),
-            BotCommand("pending", "Заявки на доступ"),
+            BotCommand("members", "Участники + отозвать доступ"),
             BotCommand("reportbeta", "🧪 Экспериментально: Отчёт"),
             BotCommand("miniapp", "Открыть мини-приложение"),
         ],
@@ -2503,6 +3481,8 @@ async def post_init(app: Application):
     else:
         await app.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
 
+    asyncio.create_task(period_watcher_loop())
+
 
 def main():
     token = os.getenv("BOT_TOKEN")
@@ -2528,6 +3508,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("balance", balance))
     app.add_handler(CommandHandler("mybudget", mybudget))
+    app.add_handler(CommandHandler("commands", commands_list_cmd))
     app.add_handler(CommandHandler("mybalance", mybalance))
     app.add_handler(CommandHandler("allbudgets", all_personal_budgets))
     app.add_handler(CommandHandler("today", today_expenses))
@@ -2536,13 +3517,16 @@ def main():
     app.add_handler(CommandHandler("categories", category_totals))
     app.add_handler(CommandHandler("months", monthly_stats))
     app.add_handler(CommandHandler("shopping", shopping_list_cmd))
-    app.add_handler(CommandHandler("pending", pending_requests))
     app.add_handler(CommandHandler("invite", invite_cmd))
+    app.add_handler(CommandHandler("members", members_cmd))
+    app.add_handler(CommandHandler("agent_off", agent_off_cmd))
+    app.add_handler(CommandHandler("agent_on", agent_on_cmd))
+    app.add_handler(CommandHandler("agent_status", agent_status_cmd))
+    app.add_handler(CommandHandler("restart_miniapp", restart_miniapp_cmd))
     app.add_handler(CommandHandler("reportbeta", experimental_report_cmd))
     app.add_handler(CommandHandler("miniapp", experimental_miniapp_cmd))
-    app.add_handler(CommandHandler("join", join_cmd))
-    app.add_handler(CallbackQueryHandler(handle_access_decision, pattern=r"^(approve|deny):"))
     app.add_handler(CallbackQueryHandler(handle_want_own_bot, pattern=r"^want_own_bot$"))
+    app.add_handler(CallbackQueryHandler(handle_remove_member, pattern=r"^remove_member:"))
     app.add_handler(
         CallbackQueryHandler(handle_shopping_clear_done_callback, pattern=rf"^{REMOVE_DONE_CALLBACK}$")
     )
