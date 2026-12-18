@@ -1,5 +1,8 @@
 ---
 title: Установка
+description: >-
+  Пошаговая установка Family Budget Bot на Windows, Linux или macOS — без
+  программирования, 10-15 минут, свой бесплатный ключ Gemini.
 ---
 
 [← на главную](index.md)
