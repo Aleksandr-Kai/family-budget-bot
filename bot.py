@@ -298,19 +298,32 @@ MENU_CATEGORIES = "📊 Итоги по категориям"
 MENU_SHOPPING = "🛒 Список покупок"
 MENU_BUDGET = "💰 Бюджет"
 MENU_SET_BUDGET = "✏️ Задать личный бюджет"
+MENU_COMMANDS = "📜 Команды"
 
-MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
-    [
-        [MENU_TODAY, MENU_SUMMARY],
-        [MENU_CATEGORIES, MENU_SHOPPING],
-        [MENU_BUDGET, MENU_SET_BUDGET],
-    ],
-    resize_keyboard=True,
-    # Без этого Telegram прячет кастомную клавиатуру, как только у
-    # пользователя открывается обычная клавиатура телефона (например, для
-    # голосового ввода) — отсюда ощущение, что меню "постоянно пропадает".
-    is_persistent=True,
-)
+
+def _last_menu_row(chat_id: int) -> list:
+    # Пока у чата ещё нет личного бюджета — показываем кнопку его задать,
+    # после этого на её месте показываем "Команды", сам ввод остаётся
+    # доступен через /mybudget.
+    if get_personal_budget(chat_id):
+        return [MENU_BUDGET, MENU_COMMANDS]
+    return [MENU_BUDGET, MENU_SET_BUDGET]
+
+
+def _main_menu_keyboard(chat_id: int) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [MENU_TODAY, MENU_SUMMARY],
+            [MENU_CATEGORIES, MENU_SHOPPING],
+            _last_menu_row(chat_id),
+        ],
+        resize_keyboard=True,
+        # Без этого Telegram прячет кастомную клавиатуру, как только у
+        # пользователя открывается обычная клавиатура телефона (например, для
+        # голосового ввода) — отсюда ощущение, что меню "постоянно пропадает".
+        is_persistent=True,
+    )
+
 
 # Переключатель: клавиатура с быстрыми командами временно отключена (переходим
 # на ИИ-агента с обычным текстом), но код не удалён — верни True, чтобы вернуть
@@ -318,11 +331,11 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
 SHOW_MENU_KEYBOARD = True
 
 
-def menu_keyboard():
+def menu_keyboard(chat_id: int):
     """Разметка клавиатуры для reply_markup: обычное меню, если оно включено
     (SHOW_MENU_KEYBOARD), иначе явный ReplyKeyboardRemove(), чтобы убрать с
     экрана уже показанную ранее клавиатуру."""
-    return MAIN_MENU_KEYBOARD if SHOW_MENU_KEYBOARD else ReplyKeyboardRemove()
+    return _main_menu_keyboard(chat_id) if SHOW_MENU_KEYBOARD else ReplyKeyboardRemove()
 
 
 # Кнопка "Убрать выполненное" — инлайн-кнопка под списком покупок (не
@@ -1076,27 +1089,6 @@ def get_access_status(chat_id: int):
     return row["status"] if row else None
 
 
-def create_access_request(chat_id: int, username: str, full_name: str):
-    conn = get_conn()
-    conn.execute(
-        """INSERT INTO access_requests (chat_id, status, username, full_name, requested_at)
-           VALUES (?, 'pending', ?, ?, ?)""",
-        (chat_id, username, full_name, datetime.now().isoformat()),
-    )
-    conn.commit()
-    conn.close()
-
-
-def set_access_status(chat_id: int, status: str):
-    conn = get_conn()
-    conn.execute(
-        "UPDATE access_requests SET status = ?, decided_at = ? WHERE chat_id = ?",
-        (status, datetime.now().isoformat(), chat_id),
-    )
-    conn.commit()
-    conn.close()
-
-
 def grant_access_via_invite(chat_id: int, username: str, full_name: str):
     """Доступ по приглашению — сразу approved, без ожидания админа."""
     conn = get_conn()
@@ -1113,13 +1105,33 @@ def grant_access_via_invite(chat_id: int, username: str, full_name: str):
     conn.close()
 
 
-def list_pending_requests():
+def list_approved_members():
     conn = get_conn()
     rows = conn.execute(
-        "SELECT * FROM access_requests WHERE status = 'pending' ORDER BY requested_at"
+        "SELECT chat_id, username, full_name FROM access_requests "
+        "WHERE status = 'approved' ORDER BY decided_at"
     ).fetchall()
     conn.close()
     return rows
+
+
+def revoke_access(chat_id: int) -> bool:
+    """Отзывает доступ приглашённого участника — удаляет его запись, как
+    будто он никогда не переходил по ссылке, и его личный бюджет (он больше
+    не часть семьи, его лимит не должен входить в общую сумму и попадаться в
+    /allbudgets). Траты, которые он уже добавил, не трогаем — это общая
+    история семейного бюджета (см. CLAUDE.md). Чтобы попасть в бота снова,
+    понадобится новая ссылка-приглашение."""
+    conn = get_conn()
+    cur = conn.execute(
+        "DELETE FROM access_requests WHERE chat_id = ? AND status = 'approved'",
+        (chat_id,),
+    )
+    conn.execute("DELETE FROM personal_budget WHERE chat_id = ?", (chat_id,))
+    conn.commit()
+    removed = cur.rowcount > 0
+    conn.close()
+    return removed
 
 
 def get_broadcast_chat_ids() -> list:
@@ -2138,16 +2150,14 @@ def check_invite_code(code: str) -> bool:
     return bool(row and row["invite_code"] and row["invite_code"] == code)
 
 
+def invalidate_invite_code():
+    """Деактивирует текущую ссылку-приглашение после того, как кто-то по ней
+    уже присоединился — она одноразовая. Новую выдаёт /invite."""
+    conn = get_conn()
+    conn.execute("UPDATE bot_settings SET invite_code = NULL WHERE id = 1")
+    conn.commit()
+    conn.close()
 
-def access_request_keyboard(chat_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✅ Одобрить", callback_data=f"approve:{chat_id}"),
-                InlineKeyboardButton("❌ Отклонить", callback_data=f"deny:{chat_id}"),
-            ]
-        ]
-    )
 
 
 ADMIN_CONTACT = "@aleksandr_kai"
@@ -2188,95 +2198,19 @@ async def handle_want_own_bot(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def ensure_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Проверяет, разрешён ли чату доступ к боту.
 
-    Если нет — сама обрабатывает сценарий (сообщает текущий статус заявки
-    либо показывает рекламную листовку незнакомому пользователю) и
-    возвращает False, чтобы вызывающий хендлер прервал обработку. Заявку на
-    доступ к этому конкретному боту создаёт только команда /join — тут это
-    не делается автоматически.
+    Доступ выдаётся только по инвайт-ссылке (/invite); если его нет — просто
+    показывает рекламную листовку незнакомому пользователю и возвращает
+    False, чтобы вызывающий хендлер прервал обработку.
     """
     chat_id = update.effective_chat.id
     if is_admin(chat_id):
         return True
 
-    status = get_access_status(chat_id)
-    if status == "approved":
+    if get_access_status(chat_id) == "approved":
         return True
-    if status == "pending":
-        await update.effective_message.reply_text(
-            "Ваша заявка на доступ ещё не одобрена администратором. Ожидайте решения."
-        )
-        return False
-    if status == "denied":
-        await update.effective_message.reply_text(
-            "Доступ к этому боту отклонён администратором."
-        )
-        return False
 
     await update.effective_message.reply_text(FLYER_TEXT, reply_markup=FLYER_KEYBOARD)
     return False
-
-
-async def join_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Скрытая команда — отправляет заявку на доступ к этому боту. Не
-    зарегистрирована в меню и не упоминается в листовке."""
-    chat_id = update.effective_chat.id
-    if is_admin(chat_id):
-        await update.message.reply_text("Вы администратор — доступ уже есть.")
-        return
-
-    status = get_access_status(chat_id)
-    if status == "approved":
-        await update.message.reply_text("У вас уже есть доступ.")
-        return
-    if status == "pending":
-        await update.message.reply_text("Заявка уже отправлена, ожидайте решения.")
-        return
-    if status == "denied":
-        await update.message.reply_text("Ваша заявка ранее была отклонена администратором.")
-        return
-
-    user = update.effective_user
-    create_access_request(chat_id, user.username, user.first_name)
-    await update.message.reply_text(
-        "Заявка на доступ отправлена администратору. Как только её одобрят, "
-        "вы сможете пользоваться ботом."
-    )
-    if ADMIN_CHAT_ID:
-        who = display_name(user)
-        try:
-            await context.bot.send_message(
-                ADMIN_CHAT_ID,
-                f"Новый запрос на доступ к боту от {who} (id {chat_id}).",
-                reply_markup=access_request_keyboard(chat_id),
-            )
-        except Exception:
-            logger.exception("Не удалось уведомить администратора о заявке")
-
-
-async def handle_access_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not is_admin(update.effective_user.id):
-        await query.answer("Только администратор может это делать.", show_alert=True)
-        return
-
-    action, chat_id_str = query.data.split(":")
-    target_chat_id = int(chat_id_str)
-
-    if action == "approve":
-        set_access_status(target_chat_id, "approved")
-        await query.edit_message_text(f"✅ Доступ одобрен для {target_chat_id}.")
-        notify_text = "Ваша заявка одобрена! Можно пользоваться ботом — отправьте /start."
-    else:
-        set_access_status(target_chat_id, "denied")
-        await query.edit_message_text(f"❌ Доступ отклонён для {target_chat_id}.")
-        notify_text = "Ваша заявка на доступ отклонена администратором."
-
-    try:
-        await context.bot.send_message(target_chat_id, notify_text)
-    except Exception:
-        logger.exception("Не удалось уведомить пользователя о решении по заявке")
-
-    await query.answer()
 
 
 async def agent_off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2381,9 +2315,10 @@ async def restart_miniapp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Админская команда — присылает ссылку-приглашение в семью. Перешедший
-    по ней сразу получает доступ (без ручного одобрения на каждого).
-    /invite new — перевыпустить ссылку (старая перестанет работать)."""
+    """Админская команда — присылает одноразовую ссылку-приглашение в
+    семью. Перешедший по ней сразу получает доступ (без ручного одобрения),
+    после чего ссылка деактивируется сама. /invite new — перевыпустить
+    ссылку, не дожидаясь перехода (старая перестанет работать)."""
     if not is_admin(update.effective_chat.id):
         await update.message.reply_text("Команда доступна только администратору.")
         return
@@ -2399,27 +2334,58 @@ async def invite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     link = f"https://t.me/{bot_username}?start=inv_{code}"
     await update.message.reply_text(
         f"{prefix}{link}\n\n"
-        "Перешедший по ней сразу получает доступ к боту. Чтобы ссылка "
-        "перестала работать — /invite new."
+        "Перешедший по ней сразу получает доступ к боту, после чего ссылка "
+        "одноразовая и перестаёт работать. Нужна ещё для кого-то — вызови "
+        "/invite заново."
     )
 
 
-async def pending_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def _member_remove_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🗑 Удалить из бота", callback_data=f"remove_member:{chat_id}")]]
+    )
+
+
+async def members_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Админская команда — список приглашённых (кроме самого админа), с
+    кнопкой отзыва доступа у каждого."""
     if not is_admin(update.effective_chat.id):
         await update.message.reply_text("Команда доступна только администратору.")
         return
 
-    rows = list_pending_requests()
+    rows = list_approved_members()
     if not rows:
-        await update.message.reply_text("Нет заявок в ожидании.")
+        await update.message.reply_text("В семье пока нет приглашённых участников.")
         return
 
     for r in rows:
         who = r["full_name"] or (f"@{r['username']}" if r["username"] else str(r["chat_id"]))
         await update.message.reply_text(
-            f"{who} (id {r['chat_id']}), заявка от {r['requested_at']}",
-            reply_markup=access_request_keyboard(r["chat_id"]),
+            f"{who} (id {r['chat_id']})",
+            reply_markup=_member_remove_keyboard(r["chat_id"]),
         )
+
+
+async def handle_remove_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user.id):
+        await query.answer("Только администратор может это делать.", show_alert=True)
+        return
+
+    target_chat_id = int(query.data.split(":")[1])
+    await query.answer()
+    if revoke_access(target_chat_id):
+        await query.edit_message_text(f"🗑 Доступ отозван (id {target_chat_id}).")
+        try:
+            await context.bot.send_message(
+                target_chat_id,
+                "Администратор отозвал ваш доступ к боту. Чтобы вернуться — "
+                "понадобится новая ссылка-приглашение.",
+            )
+        except Exception:
+            logger.exception("Не удалось уведомить пользователя об отзыве доступа")
+    else:
+        await query.edit_message_text("Этот участник уже не имеет доступа.")
 
 
 HELP_TEXT = (
@@ -2463,7 +2429,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "ссылку, по которой они сразу получат доступ, без вашего "
             "подтверждения на каждого."
         )
-        await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard())
+        await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard(chat_id))
         return
 
     # Переход по инвайт-ссылке (t.me/<bot>?start=inv_<code>) — доступ сразу,
@@ -2474,17 +2440,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if check_invite_code(code):
                 user = update.effective_user
                 grant_access_via_invite(chat_id, user.username, user.first_name)
+                invalidate_invite_code()
                 await update.message.reply_text("✅ Вы присоединились по приглашению!")
             else:
                 await update.message.reply_text("Ссылка-приглашение недействительна.")
 
     if not await ensure_access(update, context):
         return
-    await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard())
+    await update.message.reply_text(HELP_TEXT, reply_markup=menu_keyboard(chat_id))
     if is_admin(chat_id):
         await update.message.reply_text(
-            "Вы администратор. /invite — ссылка для мгновенного доступа "
-            "родным, /pending — заявки тех, кто написал боту без ссылки."
+            "Вы администратор. /invite — ссылка для мгновенного доступа родным."
         )
 
 
@@ -2528,10 +2494,40 @@ async def _cancel_budget_wait_after_timeout(chat_id: int, context: ContextTypes.
         await context.bot.send_message(
             chat_id,
             "⌛ Время на ввод суммы бюджета истекло, отменено.",
-            reply_markup=menu_keyboard(),
+            reply_markup=menu_keyboard(chat_id),
         )
     except Exception:
         logger.exception("Не удалось отправить уведомление об истечении таймаута ввода бюджета")
+
+
+ALL_COMMANDS_HELP = [
+    ("/start", "Помощь / главное меню"),
+    ("/balance", "Общий бюджет семьи"),
+    ("/mybudget", "Задать/изменить личный бюджет"),
+    ("/mybalance", "Мой личный остаток"),
+    ("/allbudgets", "Бюджеты всех участников"),
+    ("/today", "Расходы за сегодня"),
+    ("/expenses", "Расходы за текущий период"),
+    ("/summary", "Расходы по дням"),
+    ("/categories", "Итоги по категориям"),
+    ("/months", "Статистика по месяцам"),
+    ("/shopping", "Список покупок"),
+    ("/miniapp", "Открыть мини-приложение"),
+    ("/invite", "Пригласить в семью (админ)"),
+    ("/members", "Список приглашённых + отозвать доступ (админ)"),
+    ("/agent_off", "Выключить ИИ-агента (админ)"),
+    ("/agent_on", "Включить ИИ-агента (админ)"),
+    ("/agent_status", "Статус ИИ-агента (админ)"),
+    ("/restart_miniapp", "Перезапустить Mini App (админ)"),
+]
+
+
+async def commands_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_access(update, context):
+        return
+    width = max(len(cmd) for cmd, _ in ALL_COMMANDS_HELP) + 1
+    lines = [f"{html.escape(cmd):<{width}}{html.escape(desc)}" for cmd, desc in ALL_COMMANDS_HELP]
+    await update.message.reply_text(f"<pre>{chr(10).join(lines)}</pre>", parse_mode=ParseMode.HTML)
 
 
 async def mybudget(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3228,7 +3224,7 @@ async def try_handle_with_agent(update: Update, chat_id: int, who: str, text: st
         except Exception:
             logger.exception("Не удалось отправить отчёт агента")
     if reply:
-        await update.message.reply_text(reply, reply_markup=menu_keyboard())
+        await update.message.reply_text(reply, reply_markup=menu_keyboard(chat_id))
     return True
 
 
@@ -3250,6 +3246,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         MENU_SHOPPING: shopping_list_cmd,
         MENU_BUDGET: all_personal_budgets,
         MENU_SET_BUDGET: mybudget,
+        MENU_COMMANDS: commands_list_cmd,
     }
     action = menu_actions.get(text.strip())
     if action:
@@ -3259,14 +3256,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get("awaiting_personal_budget"):
         if text.strip() == CANCEL_TEXT:
             context.user_data.pop("awaiting_personal_budget", None)
-            await update.message.reply_text("Отменено.", reply_markup=menu_keyboard())
+            await update.message.reply_text("Отменено.", reply_markup=menu_keyboard(chat_id))
             return
         amount, error = resolve_budget_amount(chat_id, text)
         if amount is not None:
             context.user_data.pop("awaiting_personal_budget", None)
             set_personal_budget(chat_id, amount, who)
             await update.message.reply_text(
-                f"Личный бюджет: {fmt(amount)}.", reply_markup=menu_keyboard()
+                f"Личный бюджет: {fmt(amount)}.", reply_markup=menu_keyboard(chat_id)
             )
             return
         # Пока не введут число или не нажмут "Отмена" — остаёмся в режиме
@@ -3454,7 +3451,7 @@ async def set_admin_command_menu(bot, admin_chat_id: int):
         [
             BotCommand("start", "Помощь / главное меню"),
             BotCommand("invite", "Пригласить в семью"),
-            BotCommand("pending", "Заявки на доступ"),
+            BotCommand("members", "Участники + отозвать доступ"),
             BotCommand("reportbeta", "🧪 Экспериментально: Отчёт"),
             BotCommand("miniapp", "Открыть мини-приложение"),
         ],
@@ -3511,6 +3508,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("balance", balance))
     app.add_handler(CommandHandler("mybudget", mybudget))
+    app.add_handler(CommandHandler("commands", commands_list_cmd))
     app.add_handler(CommandHandler("mybalance", mybalance))
     app.add_handler(CommandHandler("allbudgets", all_personal_budgets))
     app.add_handler(CommandHandler("today", today_expenses))
@@ -3519,17 +3517,16 @@ def main():
     app.add_handler(CommandHandler("categories", category_totals))
     app.add_handler(CommandHandler("months", monthly_stats))
     app.add_handler(CommandHandler("shopping", shopping_list_cmd))
-    app.add_handler(CommandHandler("pending", pending_requests))
     app.add_handler(CommandHandler("invite", invite_cmd))
+    app.add_handler(CommandHandler("members", members_cmd))
     app.add_handler(CommandHandler("agent_off", agent_off_cmd))
     app.add_handler(CommandHandler("agent_on", agent_on_cmd))
     app.add_handler(CommandHandler("agent_status", agent_status_cmd))
     app.add_handler(CommandHandler("restart_miniapp", restart_miniapp_cmd))
     app.add_handler(CommandHandler("reportbeta", experimental_report_cmd))
     app.add_handler(CommandHandler("miniapp", experimental_miniapp_cmd))
-    app.add_handler(CommandHandler("join", join_cmd))
-    app.add_handler(CallbackQueryHandler(handle_access_decision, pattern=r"^(approve|deny):"))
     app.add_handler(CallbackQueryHandler(handle_want_own_bot, pattern=r"^want_own_bot$"))
+    app.add_handler(CallbackQueryHandler(handle_remove_member, pattern=r"^remove_member:"))
     app.add_handler(
         CallbackQueryHandler(handle_shopping_clear_done_callback, pattern=rf"^{REMOVE_DONE_CALLBACK}$")
     )
