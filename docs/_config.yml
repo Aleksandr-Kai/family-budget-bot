@@ -3,12 +3,14 @@ description: >-
   Свой Telegram-бот для учёта семейного бюджета — пиши траты текстом,
   голосом или фото чека, без чужих серверов и чужого ИИ. Бесплатно,
   установка 10-15 минут, без программирования.
-theme: jekyll-theme-cayman
 markdown: kramdown
 lang: ru
 url: "https://aleksandr-kai.github.io"
 baseurl: "/family-budget-bot"
 github_username: Aleksandr-Kai
+repo_url: "https://github.com/Aleksandr-Kai/family-budget-bot"
+author_name: "Александр Кай"
+author_url: "https://aleksandr-kai.github.io/"
 plugins:
   - jekyll-seo-tag
   - jekyll-sitemap

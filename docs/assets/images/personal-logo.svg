@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 480" role="img" aria-label="Aleksandr Kai">
+  <rect x="6" y="6" width="468" height="468" rx="102" fill="#15181a" stroke="#4a5155" stroke-width="12"/>
+  <g fill="#e4e1d5">
+    <path d="M197 92H255L294 169L260 223L225 151L172 266H231L202 313H151L117 388H58Z"/>
+    <path d="M329 152H374L327 226L412 388H349L293 278L270 313H225Z"/>
+  </g>
+  <path fill="#e6902b" d="M346 92H421V166H396V117H346Z"/>
+</svg>

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="{{ site.lang | default: 'ru' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{% seo %}
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="{{ '/assets/css/style.css' | relative_url }}">
+<link rel="icon" type="image/png" sizes="64x64" href="{{ '/assets/images/favicon-64.png' | relative_url }}">
+<link rel="apple-touch-icon" href="{{ '/assets/images/apple-touch-icon.png' | relative_url }}">
+</head>
+<body>
+<div class="wrap">
+  <header class="site-header">
+    <a class="brand" href="{{ '/' | relative_url }}">
+      <img class="mark" src="{{ '/assets/images/bot-logo.jpg' | relative_url }}" alt="">
+      {{ site.title }}
+    </a>
+    <nav class="header-links">
+      <a href="{{ site.repo_url }}">GitHub</a>
+      <a href="{{ '/install.html' | relative_url }}">Установка</a>
+    </nav>
+  </header>
+
+  <main class="content">
+    {{ content }}
+  </main>
+
+  <footer class="site-footer">
+    <span>© {{ 'now' | date: "%Y" }} {{ site.title }}</span> ·
+    <a href="{{ site.repo_url }}">Исходный код на GitHub</a> ·
+    <span class="made-by">Сделано
+      <a href="{{ site.author_url }}">{{ site.author_name }}</a>
+      <img src="{{ '/assets/images/personal-logo.svg' | relative_url }}" alt="">
+    </span>
+  </footer>
+</div>
+</body>
+</html>
