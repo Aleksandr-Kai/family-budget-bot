@@ -4,12 +4,14 @@ echo ===============================================
 echo  Family Budget Bot - запуск
 echo ===============================================
 echo.
-echo Бот запускается. Открой его в Telegram и отправь /start.
-echo Первый, кто это сделает, становится администратором.
-echo.
-echo Чтобы остановить бота - закрой это окно или нажми Ctrl+C.
-echo.
 
-wsl -d Ubuntu -- bash -lc "cd ~/family-budget-bot && .venv/bin/python3 bot.py"
+wsl -d Ubuntu -- bash -lc ~/family-budget-bot/autostart.sh
 
+echo.
+echo Если выше написано "Бот запущен" - откройте его в Telegram и отправьте
+echo /start. Первый, кто это сделает, становится администратором.
+echo.
+echo Бот работает в фоне - это окно можно закрыть, бот не остановится.
+echo Чтобы остановить бота - запустите stop_windows.bat.
+echo.
 pause

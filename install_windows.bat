@@ -49,7 +49,8 @@ echo.
 echo ===============================================
 echo  Готово! Дальше:
 echo   1^) start_windows.bat     - запустить бота и стать администратором ^(/start в Telegram^)
-echo   2^) autostart_windows.bat - чтобы бот запускался сам при входе в Windows
+echo   2^) stop_windows.bat      - остановить бота
+echo   3^) autostart_windows.bat - чтобы бот запускался сам при входе в Windows
 echo ===============================================
 pause
 exit /b 0
