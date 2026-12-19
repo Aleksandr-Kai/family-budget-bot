@@ -22,6 +22,21 @@ import bot
 
 logger = logging.getLogger(__name__)
 
+# Блокировка по chat_id: если пользователь шлёт несколько сообщений подряд, не
+# дожидаясь ответа, обработка идёт строго по очереди. Без этого вторая
+# параллельная обработка читает историю диалога до того, как первая сохранит
+# свой ответ, видит там "повисшее" сообщение без ответа и повторно его
+# обрабатывает — например, дважды записывает одну и ту же трату.
+_chat_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = _chat_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _chat_locks[chat_id] = lock
+    return lock
+
 # ---------------------------------------------------------------------------
 # Хранилище истории диалога с агентом (отдельная таблица, не трогает
 # существующие данные бота).
@@ -560,29 +575,29 @@ async def _tool_record_expense(chat_id: int, who: str, args: dict) -> dict:
 
 
 def _get_last_expense_id(chat_id: int):
+    """chat_id не используется для фильтрации — бюджет общий на всю семью
+    (см. CLAUDE.md), "последняя трата" означает последнюю трату любого
+    участника, а не только того, кто сейчас пишет агенту."""
     conn = bot.get_conn()
-    row = conn.execute(
-        "SELECT id FROM expenses WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
-        (chat_id,),
-    ).fetchone()
+    row = conn.execute("SELECT id FROM expenses ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
     return row["id"] if row else None
 
 
 def _find_target_expense_id(chat_id: int, target_description: str):
-    """Ищет трату по названию среди последних записей чата (сначала точное
-    вхождение подстроки, затем нечёткое совпадение через difflib). Если
-    target_description не передан — откатывается на последнюю добавленную
-    трату (старое поведение, годится только когда пользователь явно не
-    называл, какую трату имеет в виду)."""
+    """Ищет трату по названию среди последних записей ВСЕЙ семьи (не только
+    того чата, который сейчас пишет агенту — бюджет общий, см. CLAUDE.md):
+    сначала точное вхождение подстроки, затем нечёткое совпадение через
+    difflib. Если target_description не передан — откатывается на последнюю
+    добавленную трату (старое поведение, годится только когда пользователь
+    явно не называл, какую трату имеет в виду)."""
     target_description = (target_description or "").strip()
     if not target_description:
         return _get_last_expense_id(chat_id)
 
     conn = bot.get_conn()
     rows = conn.execute(
-        "SELECT id, description FROM expenses WHERE chat_id = ? ORDER BY id DESC LIMIT 30",
-        (chat_id,),
+        "SELECT id, description FROM expenses ORDER BY id DESC LIMIT 30",
     ).fetchall()
     conn.close()
     if not rows:
@@ -1276,6 +1291,11 @@ def _build_agent_system_instruction() -> str:
         "не умеешь) — так и скажи прямо, что такой возможности нет, и предложи ближайшую "
         "реальную альтернативу (например, таблицу или текстовый отчёт), а не подменяй "
         "результат похожим инструментом и не называй его тем, о чём просили."
+        "После успешного record_expense в ответе пользователю ВСЕГДА добавляй отдельной "
+        "строкой остаток личного бюджета — бери его из поля remaining_personal_budget "
+        "результата инструмента, формат «Остаток личного бюджета: <число> <валюта>». Если "
+        "remaining_personal_budget равно null (личный бюджет не задан) — не упоминай "
+        "остаток вовсе, не придумывай его. "
         "По умолчанию любое сообщение о покупке/оплате — это НОВАЯ трата через "
         "record_expense, даже если сегодня уже была трата с таким же названием "
         "(например, «овощи» утром и «овощи» вечером — это ДВЕ разные траты, а не "
@@ -1363,7 +1383,8 @@ async def agent_turn(chat_id: int, who: str, user_text: str, max_tool_rounds: in
     здесь и превращаются в обычный ответ пользователю.
     """
     try:
-        return await _agent_turn_inner(chat_id, who, user_text, max_tool_rounds)
+        async with _get_chat_lock(chat_id):
+            return await _agent_turn_inner(chat_id, who, user_text, max_tool_rounds)
     except Exception:
         logger.exception("agent_turn failed for chat_id=%s", chat_id)
         return "Что-то пошло не так на стороне ИИ-агента. Попробуй переформулировать или повторить чуть позже.", [], []
