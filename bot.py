@@ -1544,7 +1544,8 @@ def set_personal_budget(chat_id: int, amount: float, display_name_: str = None):
         """INSERT INTO personal_budget (chat_id, amount, start_date, display_name)
            VALUES (?, ?, ?, ?)
            ON CONFLICT(chat_id) DO UPDATE SET
-               amount=excluded.amount, display_name=excluded.display_name""",
+               amount=excluded.amount, start_date=excluded.start_date,
+               display_name=excluded.display_name""",
         (chat_id, amount, datetime.now().isoformat(), display_name_),
     )
     conn.commit()
