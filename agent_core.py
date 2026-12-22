@@ -563,7 +563,7 @@ async def _tool_record_expense(chat_id: int, who: str, args: dict) -> dict:
     budget = bot.get_personal_budget(chat_id)
     if budget:
         spent = bot.get_spent_since_by_chat(chat_id, bot.current_period_start())
-        remaining = budget["amount"] - spent
+        remaining = round(budget["amount"] - spent, 1)
     return {
         "ok": True,
         "expense_id": expense_id,
@@ -772,7 +772,7 @@ async def _tool_get_balance(chat_id: int, who: str, args: dict) -> dict:
     if budget:
         spent = bot.get_spent_since_by_chat(chat_id, bot.current_period_start())
         result["personal_budget"] = budget["amount"]
-        result["personal_remaining"] = budget["amount"] - spent
+        result["personal_remaining"] = round(budget["amount"] - spent, 1)
     else:
         result["personal_budget"] = None
     return result

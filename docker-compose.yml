@@ -1,0 +1,19 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  webapp:
+    build: .
+    command: python webapp_server.py
+    env_file: .env
+    environment:
+      - WEBAPP_HOST=0.0.0.0
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "127.0.0.1:8793:8793"
+    restart: unless-stopped

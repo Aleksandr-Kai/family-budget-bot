@@ -1,0 +1,11 @@
+.venv
+.git
+__pycache__
+*.pyc
+data
+money_control.db
+bot.log
+webapp.log
+bot.pid
+.env
+docs

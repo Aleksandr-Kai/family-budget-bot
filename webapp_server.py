@@ -478,4 +478,4 @@ def api_shopping_rename():
 
 if __name__ == "__main__":
     bot.init_db()
-    app.run(host="127.0.0.1", port=8793, debug=bool(DEV_CHAT_ID))
+    app.run(host=os.getenv("WEBAPP_HOST", "127.0.0.1"), port=8793, debug=bool(DEV_CHAT_ID))

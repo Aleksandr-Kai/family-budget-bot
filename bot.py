@@ -278,11 +278,9 @@ async def ask_llm_json(system_instruction: str, user_content: str, gemini_schema
 
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID")) if os.getenv("ADMIN_CHAT_ID") else None
 
-# Временный адрес туннеля для экспериментального HTML-отчёта (Mini App).
-# Меняется при перезапуске cloudflared — тогда нужно обновить .env.
-EXPERIMENTAL_REPORT_URL = os.getenv("EXPERIMENTAL_REPORT_URL")
-# Mini App (webapp_server.py) — отдельный туннель, отдельная переменная.
-EXPERIMENTAL_MINIAPP_URL = os.getenv("EXPERIMENTAL_MINIAPP_URL")
+# Адрес туннеля до Mini App (webapp_server.py). Меняется при перезапуске
+# cloudflared — тогда нужно обновить .env (см. scripts/tunnel_watch.sh).
+MINIAPP_URL = os.getenv("MINIAPP_URL")
 
 CANCEL_TEXT = "Отмена"
 CANCEL_KEYBOARD = ReplyKeyboardMarkup(
@@ -3413,35 +3411,18 @@ async def handle_shopping_clear_done_callback(update: Update, context: ContextTy
     await query.answer()
 
 
-async def experimental_report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def miniapp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_chat.id):
         await update.message.reply_text("Команда доступна только администратору.")
         return
-    if not EXPERIMENTAL_REPORT_URL:
-        await update.message.reply_text("Экспериментальный отчёт сейчас не настроен.")
-        return
-    keyboard = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("📊 Открыть отчёт", web_app=WebAppInfo(url=EXPERIMENTAL_REPORT_URL))]]
-    )
-    await update.message.reply_text(
-        "Экспериментальный вид отчёта — адаптивная HTML-страница, открывается "
-        "прямо внутри Telegram.",
-        reply_markup=keyboard,
-    )
-
-
-async def experimental_miniapp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_chat.id):
-        await update.message.reply_text("Команда доступна только администратору.")
-        return
-    if not EXPERIMENTAL_MINIAPP_URL:
+    if not MINIAPP_URL:
         await update.message.reply_text("Мини-приложение сейчас не настроено.")
         return
     keyboard = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🚀 Открыть мини-приложение", web_app=WebAppInfo(url=EXPERIMENTAL_MINIAPP_URL))]]
+        [[InlineKeyboardButton("🚀 Открыть мини-приложение", web_app=WebAppInfo(url=MINIAPP_URL))]]
     )
     await update.message.reply_text(
-        "Прототип мини-приложения — дашборд, расходы, категории, список покупок.",
+        "Мини-приложение — дашборд, расходы, категории, список покупок.",
         reply_markup=keyboard,
     )
 
@@ -3453,7 +3434,6 @@ async def set_admin_command_menu(bot, admin_chat_id: int):
             BotCommand("start", "Помощь / главное меню"),
             BotCommand("invite", "Пригласить в семью"),
             BotCommand("members", "Участники + отозвать доступ"),
-            BotCommand("reportbeta", "🧪 Экспериментально: Отчёт"),
             BotCommand("miniapp", "Открыть мини-приложение"),
         ],
         scope=BotCommandScopeChat(chat_id=admin_chat_id),
@@ -3473,10 +3453,10 @@ async def post_init(app: Application):
     # Кнопка меню (значок рядом с полем ввода) открывает мини-приложение
     # напрямую, а не список команд — если URL не настроен (например, в
     # локальной отладке без туннеля), откатываемся на обычное меню команд.
-    if EXPERIMENTAL_MINIAPP_URL:
+    if MINIAPP_URL:
         await app.bot.set_chat_menu_button(
             menu_button=MenuButtonWebApp(
-                text="Открыть", web_app=WebAppInfo(url=EXPERIMENTAL_MINIAPP_URL)
+                text="Открыть", web_app=WebAppInfo(url=MINIAPP_URL)
             )
         )
     else:
@@ -3524,8 +3504,7 @@ def main():
     app.add_handler(CommandHandler("agent_on", agent_on_cmd))
     app.add_handler(CommandHandler("agent_status", agent_status_cmd))
     app.add_handler(CommandHandler("restart_miniapp", restart_miniapp_cmd))
-    app.add_handler(CommandHandler("reportbeta", experimental_report_cmd))
-    app.add_handler(CommandHandler("miniapp", experimental_miniapp_cmd))
+    app.add_handler(CommandHandler("miniapp", miniapp_cmd))
     app.add_handler(CallbackQueryHandler(handle_want_own_bot, pattern=r"^want_own_bot$"))
     app.add_handler(CallbackQueryHandler(handle_remove_member, pattern=r"^remove_member:"))
     app.add_handler(
