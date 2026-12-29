@@ -123,6 +123,7 @@ TOOL_LIST_RECENT_EXPENSES = genai_types.FunctionDeclaration(
         "того, кто её добавил; если пользователь спрашивает про конкретного "
         "человека («что потратила Ольга») — сам отфильтруй результат по added_by, "
         "отдельного параметра для этого нет. "
+        "Для отчётного периода передавай его даты из системной инструкции. "
         "Диапазон дат — универсальный способ: сам вычисли date_from/date_to из "
         "текущей даты (она есть в системной инструкции) и того, как пользователь "
         "описал период — «вчера», «11 декабря», «позавчера», «с 1 по 5 декабря», "
@@ -145,6 +146,43 @@ TOOL_LIST_RECENT_EXPENSES = genai_types.FunctionDeclaration(
                 ),
             ),
         },
+    ),
+)
+
+TOOL_SHOW_CATEGORY_REPORT = genai_types.FunctionDeclaration(
+    name="show_category_report",
+    description=(
+        "Отправить пользователю готовый отчёт о расходах за диапазон дат, "
+        "сгруппированный по категориям, с общим итогом и итогами по людям. Это "
+        "способ по умолчанию для отчёта за отчётный период, неделю, месяц и любой "
+        "другой диапазон из нескольких дней, если пользователь не просил каждую "
+        "трату по отдельности. Отчёт отправляется сам — не пересказывай его. Если "
+        "такой отчёт просят картинкой (в том числе «покажи это картинкой» после "
+        "него), вызови этот инструмент один раз с as_image=true и теми же датами — "
+        "render_table_as_image для него не нужен."
+    ),
+    parameters=genai_types.Schema(
+        type=genai_types.Type.OBJECT,
+        properties={
+            "date_from": genai_types.Schema(
+                type=genai_types.Type.STRING, description="Начало, включительно, YYYY-MM-DD"
+            ),
+            "date_to": genai_types.Schema(
+                type=genai_types.Type.STRING, description="Конец, включительно, YYYY-MM-DD"
+            ),
+            "added_by": genai_types.Schema(
+                type=genai_types.Type.STRING,
+                description=(
+                    "Только траты этого человека — имя как в поле added_by. "
+                    "Не передавай, если нужен отчёт по всей семье."
+                ),
+            ),
+            "as_image": genai_types.Schema(
+                type=genai_types.Type.BOOLEAN,
+                description="true — прислать только картинкой, без текстового отчёта",
+            ),
+        },
+        required=["date_from", "date_to"],
     ),
 )
 
@@ -486,6 +524,7 @@ ALL_TOOLS = genai_types.Tool(
     function_declarations=[
         TOOL_RECORD_EXPENSE,
         TOOL_LIST_RECENT_EXPENSES,
+        TOOL_SHOW_CATEGORY_REPORT,
         TOOL_EDIT_EXPENSE,
         TOOL_DELETE_LAST_EXPENSE,
         TOOL_ADD_SHOPPING_ITEMS,
@@ -659,12 +698,77 @@ async def _tool_list_recent_expenses(chat_id: int, who: str, args: dict) -> dict
         }
         for r in rows
     ]
+    by_person, by_category = {}, {}
+    for r in rows:
+        person = r["added_by"] or "неизвестно"
+        category = r["category"] or "Другое"
+        by_person[person] = by_person.get(person, 0) + r["amount"]
+        by_category[category] = by_category.get(category, 0) + r["amount"]
     return {
         "ok": True,
+        "total": round(sum(r["amount"] for r in rows), 1),
+        "total_by_person": {k: round(v, 1) for k, v in by_person.items()},
+        "total_by_category": {k: round(v, 1) for k, v in by_category.items()},
         "expenses": items,
         "date_from": day_start.strftime("%Y-%m-%d"),
         "date_to": (day_end - timedelta(days=1)).strftime("%Y-%m-%d"),
     }
+
+
+async def _tool_show_category_report(chat_id: int, who: str, args: dict) -> dict:
+    if not args.get("date_from") or not args.get("date_to"):
+        return {"ok": False, "error": "Нужны обе даты: date_from и date_to."}
+    data = await _tool_list_recent_expenses(chat_id, who, args)
+    if not data["ok"]:
+        return data
+
+    items = data["expenses"]
+    person = str(args.get("added_by") or "").strip()
+    if person:
+        names = sorted({i["added_by"] for i in items if i["added_by"]})
+        if names and person.lower() not in (n.lower() for n in names):
+            return {
+                "ok": False,
+                "error": (
+                    f"Имени «{person}» в тратах за этот диапазон нет, есть: "
+                    f"{', '.join(names)}. Если это тот же человек в другом написании "
+                    "(Ольга — Olga), повтори вызов с именем из списка."
+                ),
+            }
+        items = [i for i in items if (i["added_by"] or "").lower() == person.lower()]
+    if not items:
+        return {"ok": True, "total": 0, "message": "За этот диапазон трат нет."}
+
+    by_category, by_person = {}, {}
+    for i in items:
+        category = i["category"] or "Другое"
+        name = i["added_by"] or "неизвестно"
+        by_category[category] = by_category.get(category, 0) + i["amount"]
+        by_person[name] = by_person.get(name, 0) + i["amount"]
+    total = sum(by_category.values())
+
+    rows = [
+        [category, bot.fmt(amount)]
+        for category, amount in sorted(by_category.items(), key=lambda kv: -kv[1])
+    ]
+    footer = [f"Итого: {bot.fmt(total)}"]
+    if not person:
+        footer += [f"{name}: {bot.fmt(amount)}" for name, amount in by_person.items()]
+
+    date_from = datetime.strptime(data["date_from"], "%Y-%m-%d")
+    date_to = datetime.strptime(data["date_to"], "%Y-%m-%d")
+    title = f"Расходы {date_from:%d.%m.%Y} – {date_to:%d.%m.%Y}"
+    if person:
+        title += f", {person}"
+    result = {"ok": True, "total": round(total, 1)}
+    headers = ["Категория", "Сумма"]
+    if args.get("as_image"):
+        # У картинки нет подвала — итоги идут обычными строками таблицы.
+        totals = [line.split(": ", 1) for line in footer]
+        result["image_paths"] = _render_table_images(title, headers, rows + totals)
+    else:
+        result["report_chunks"] = _render_report_text(title, headers, rows, footer)
+    return result
 
 
 def _check_target_amount_mismatch(target_id: int, target_amount, confirm: bool):
@@ -1237,6 +1341,7 @@ async def _tool_restart_miniapp(chat_id: int, who: str, args: dict) -> dict:
 TOOL_IMPL = {
     "record_expense": _tool_record_expense,
     "list_recent_expenses": _tool_list_recent_expenses,
+    "show_category_report": _tool_show_category_report,
     "edit_expense": _tool_edit_expense,
     "delete_expense": _tool_delete_expense,
     "add_shopping_items": _tool_add_shopping_items,
@@ -1259,6 +1364,30 @@ _WEEKDAYS_RU = [
 ]
 
 
+def _describe_report_periods(limit: int = 6) -> str:
+    """Границы отчётных периодов для системной инструкции (обе даты включительно)."""
+    from datetime import timedelta
+
+    conn = bot.get_conn()
+    rows = conn.execute(
+        "SELECT start_date FROM period_starts WHERE start_date <= ? "
+        "ORDER BY start_date DESC LIMIT ?",
+        (datetime.now().isoformat(), limit),
+    ).fetchall()
+    conn.close()
+    starts = [datetime.fromisoformat(r["start_date"]) for r in rows]
+    if not starts:
+        starts = [datetime.fromisoformat(bot.current_period_start())]
+
+    last_day = datetime.fromisoformat(bot.next_period_start()) - timedelta(days=1)
+    lines = [f"текущий: с {starts[0]:%Y-%m-%d} по {last_day:%Y-%m-%d}"]
+    for i in range(1, len(starts)):
+        label = "прошлый (предыдущий)" if i == 1 else f"{i} периода(ов) назад"
+        end = starts[i - 1] - timedelta(days=1)
+        lines.append(f"{label}: с {starts[i]:%Y-%m-%d} по {end:%Y-%m-%d}")
+    return "; ".join(lines)
+
+
 def _build_agent_system_instruction() -> str:
     categories = ", ".join(bot.get_categories())
     now = datetime.now()
@@ -1270,6 +1399,15 @@ def _build_agent_system_instruction() -> str:
         "«11 декабря», «на прошлой неделе», «за последние 3 дня» и т.п. — и передавать "
         "их в инструменты как конкретные YYYY-MM-DD. Не полагайся на то, что инструмент "
         "сам поймёт человеческую формулировку даты — считать её должен ты. "
+        "Бюджет живёт отчётными периодами, они не совпадают с календарными месяцами. "
+        f"Известные периоды (даты включительно) — {_describe_report_periods()}. "
+        "Когда пользователь говорит про «период», «этот период», «прошлый период» и "
+        "т.п., бери date_from/date_to из этого списка. Отчёт за период или другой "
+        "диапазон из нескольких дней показывай через show_category_report (по "
+        "категориям); list_recent_expenses для этого используй, только если "
+        "пользователь просит отдельные траты. "
+        "Если нужного периода в списке нет — скажи, что данных о нём нет. Итоги бери "
+        "из результата инструмента, не складывай сам. "
         f"Валюта в этом бюджете — {currency}. Все суммы (трат, бюджета и т.п.) всегда "
         f"в {currency}, даже если пользователь не назвал валюту явно — называй её в "
         f"ответах именно так, никогда не придумывай другую валюту (не пиши «рублей», "
